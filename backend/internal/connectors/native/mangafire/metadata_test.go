@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/gabriel/cross-site-tracker/backend/internal/connectors"
 )
@@ -21,9 +19,7 @@ func float64Pointer(value float64) *float64 {
 // demographic, the synopsis reduced to plain text and the 0-10 rating as is.
 func TestMangaFireResolveReadsSeriesMetadata(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece")
 	if err != nil {
@@ -57,23 +53,15 @@ func TestMangaFireResolveReadsSeriesMetadata(t *testing.T) {
 // the fields that still read correctly are kept.
 func TestMangaFireMalformedMetadataNeverFailsResolve(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece",
-			"type":5,"status":{"code":"releasing"},"year":"1997","contentRating":null,
-			"rating":"9.4","ratingCount":"many","synopsisHtml":["not","html"],
+	mux.HandleFunc(apiRoot+"/titles/dkw", jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece",
+			"type":5,"status":{"code":"releasing"},"year":"1997","content_rating":null,
+			"rating":"9.4","synopsis_html":["not","html"],"links":{"md":[1]},
 			"genres":{"id":1,"title":"Action"},"themes":"Pirates","demographics":null,
 			"authors":[{"id":7,"title":"ODA Eiichiro"},42,{"id":9,"title":null},{"id":10,"name":"Ghost Writer"}],
 			"artists":[[]]}}`))
-	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":75117,"number":1187,"language":"en","createdAt":1783047602}],"meta":{"hasNext":false}}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", jsonHandler(`{"data":[{"id":"75117","number":1187,"language":"en","created_at":1783047602}],"meta":{"has_more":false}}`))
+	server := newFakeSite(t, mux)
+	connector := newTestConnector(server.URL)
 
 	resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece")
 	if err != nil {
@@ -99,18 +87,10 @@ func TestMangaFireMalformedMetadataNeverFailsResolve(t *testing.T) {
 // struct a consumer would have to recognise as empty.
 func TestMangaFireRecordWithoutMetadataReportsNone(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","genres":[],"rating":0,"ratingCount":12}}`))
-	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[],"meta":{"hasNext":false}}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	mux.HandleFunc(apiRoot+"/titles/dkw", jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece","genres":[],"rating":{"average":0,"count":12},"links":[]}}`))
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", jsonHandler(`{"data":[],"meta":{"has_more":false}}`))
+	server := newFakeSite(t, mux)
+	connector := newTestConnector(server.URL)
 
 	resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece")
 	if err != nil {
@@ -159,6 +139,36 @@ func TestMangaFireLooseNumberGuards(t *testing.T) {
 		}
 		if got := number.count(); got != tc.wantCount {
 			t.Fatalf("%s: count = %d, want %d", tc.raw, got, tc.wantCount)
+		}
+	}
+}
+
+// The rating is an object since the relaunch, {"average":9.12,"count":4821};
+// a bare number reads as the average, and any other shape as no rating.
+func TestMangaFireLooseRatingShapes(t *testing.T) {
+	cases := []struct {
+		raw       string
+		want      *float64
+		wantVotes int
+	}{
+		{raw: `{"average":9.12,"count":4821}`, want: float64Pointer(9.12), wantVotes: 4821},
+		{raw: `{"average":"8.5","count":"many"}`, want: float64Pointer(8.5)},
+		{raw: `{"count":12}`, wantVotes: 12},
+		{raw: `7.25`, want: float64Pointer(7.25)},
+		{raw: `"6"`, want: float64Pointer(6)},
+		{raw: `[9]`},
+		{raw: `null`},
+	}
+	for _, tc := range cases {
+		var rating looseRating
+		if err := json.Unmarshal([]byte(tc.raw), &rating); err != nil {
+			t.Fatalf("%s: decode must never fail, got %v", tc.raw, err)
+		}
+		if got := rating.Average.rating(10); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: average = %v, want %v", tc.raw, got, tc.want)
+		}
+		if got := rating.Count.count(); got != tc.wantVotes {
+			t.Fatalf("%s: count = %d, want %d", tc.raw, got, tc.wantVotes)
 		}
 	}
 }

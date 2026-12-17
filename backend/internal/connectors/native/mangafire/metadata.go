@@ -10,7 +10,7 @@ import (
 	"github.com/gabriel/cross-site-tracker/backend/internal/connectors"
 )
 
-// apiTitleDetail is the record /api/titles/{hid} answers with: the fields a
+// apiTitleDetail is the record /api/v2/titles/{hid} answers with: the fields a
 // search row shares (apiTitle) plus what the site says about the series. Only
 // the detail record is read for metadata; search rows carry some of the same
 // fields, but MangaResult.Metadata is a resolve-only field.
@@ -18,26 +18,47 @@ import (
 // Every metadata field is decoded leniently (see looseString and friends): the
 // title record is what the resolve rests on, so a field that changes shape — a
 // number sent as a string, an object where a list was — must cost that field
-// alone, never the whole resolve.
+// alone, never the whole resolve. The relaunch of 2026-12-17 renamed most of
+// them (snake_case) and turned the rating into an object; the record also
+// lists formats and user tags now, which are not read.
 type apiTitleDetail struct {
 	apiTitle
 
 	Type          looseString `json:"type"`
 	Status        looseString `json:"status"`
 	Year          looseNumber `json:"year"`
-	ContentRating looseString `json:"contentRating"`
-	Rating        looseNumber `json:"rating"`
-	RatingCount   looseNumber `json:"ratingCount"`
-	SynopsisHTML  looseString `json:"synopsisHtml"`
+	ContentRating looseString `json:"content_rating"`
+	Rating        looseRating `json:"rating"`
+	SynopsisHTML  looseString `json:"synopsis_html"`
 	Genres        looseLabels `json:"genres"`
 	Themes        looseLabels `json:"themes"`
 	Demographics  looseLabels `json:"demographics"`
 	Authors       looseLabels `json:"authors"`
 	Artists       looseLabels `json:"artists"`
 
-	// Links are MangaFire's pointers to the series on other sites, keyed by
-	// its own short names ("md", "mu", "mb", "al", "mal"); see crossLinks.
+	// Links are MangaFire's pointers to the series on other sites, under its
+	// own short names ("md", "mu", "mb", "al", "mal"); see crossLinks.
 	Links looseLinks `json:"links"`
+}
+
+// looseRating decodes the record's {"average":6.8,"count":15}. A bare number
+// is read as the average, and any other shape as no rating.
+type looseRating struct {
+	Average looseNumber
+	Count   looseNumber
+}
+
+func (rating *looseRating) UnmarshalJSON(data []byte) error {
+	*rating = looseRating{}
+	var object struct {
+		Average looseNumber `json:"average"`
+		Count   looseNumber `json:"count"`
+	}
+	if json.Unmarshal(data, &object) == nil {
+		rating.Average, rating.Count = object.Average, object.Count
+		return nil
+	}
+	return rating.Average.UnmarshalJSON(data)
 }
 
 // crossLinkKeys maps MangaFire's link names onto the keys of
@@ -72,27 +93,49 @@ func (detail apiTitleDetail) crossLinks() map[string]string {
 	return links
 }
 
-// looseLinks decodes the record's {"md":"https://…"} object. A title with no
-// links sends an empty array instead ("links":[], seen 2026-11-25 on several
-// titles), and any other shape, like a non-string value, costs that entry or
-// the whole field — never the record.
+// looseLinks decodes the record's links into name -> URL. Since the relaunch
+// they are a list, [{"site":"md","name":"MangaDex","host":"mangadex.org",
+// "url":"https://…"}]; before it they were an object, {"md":"https://…"}, sent
+// as [] when empty. Both read, and any other shape, like a non-string value,
+// costs that entry or the whole field — never the record.
 type looseLinks map[string]string
 
 func (links *looseLinks) UnmarshalJSON(data []byte) error {
 	*links = nil
+	add := func(name string, value string) {
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if name == "" || value == "" {
+			return
+		}
+		if *links == nil {
+			*links = looseLinks{}
+		}
+		(*links)[name] = value
+	}
+
+	var list []json.RawMessage
+	if json.Unmarshal(data, &list) == nil {
+		for _, raw := range list {
+			var entry struct {
+				Site looseString `json:"site"`
+				URL  looseString `json:"url"`
+			}
+			if json.Unmarshal(raw, &entry) == nil {
+				add(string(entry.Site), string(entry.URL))
+			}
+		}
+		return nil
+	}
+
 	var entries map[string]json.RawMessage
 	if json.Unmarshal(data, &entries) != nil {
 		return nil
 	}
 	for name, raw := range entries {
 		var value string
-		if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
-			continue
+		if json.Unmarshal(raw, &value) == nil {
+			add(name, value)
 		}
-		if *links == nil {
-			*links = looseLinks{}
-		}
-		(*links)[name] = strings.TrimSpace(value)
 	}
 	return nil
 }
@@ -111,13 +154,13 @@ func (detail apiTitleDetail) metadata() *connectors.SeriesMetadata {
 		Description:   connectors.PlainDescription(string(detail.SynopsisHTML)),
 		Authors:       connectors.CleanLabels(detail.Authors),
 		Artists:       connectors.CleanLabels(detail.Artists),
-		Rating:        detail.Rating.rating(10),
+		Rating:        detail.Rating.Average.rating(10),
 	}
 	if demographics := connectors.CleanLabels(detail.Demographics); len(demographics) > 0 {
 		metadata.Demographic = demographics[0]
 	}
 	if metadata.Rating != nil {
-		metadata.RatingVotes = detail.RatingCount.count()
+		metadata.RatingVotes = detail.Rating.Count.count()
 	}
 	if metadata.Empty() {
 		return nil
@@ -186,8 +229,8 @@ func (n looseNumber) rating(outOf float64) *float64 {
 	return connectors.ParseRating(strconv.FormatFloat(n.value, 'f', -1, 64), outOf)
 }
 
-// looseLabels decodes MangaFire's [{"id":5,"title":"Comedy"}] lists into their
-// titles. A plain string entry is taken as is, an entry of any other shape is
+// looseLabels decodes MangaFire's [{"id":5,"name":"Comedy"}] lists into their
+// names ("title" before the relaunch; both read). A plain string entry is taken as is, an entry of any other shape is
 // skipped, and a value that is not a list at all decodes as empty.
 type looseLabels []string
 

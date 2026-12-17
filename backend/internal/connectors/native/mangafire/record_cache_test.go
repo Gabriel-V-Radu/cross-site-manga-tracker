@@ -3,11 +3,9 @@ package mangafire
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/gabriel/cross-site-tracker/backend/internal/connectors"
 )
@@ -20,19 +18,16 @@ func TestMangaFireResolveCachesTheDetailRecord(t *testing.T) {
 	chapter := atomic.Int32{}
 	chapter.Store(1187)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/dkw", func(w http.ResponseWriter, r *http.Request) {
 		detailHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","type":"manga"}}`))
+		jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece","type":"manga"}}`)(w, r)
 	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", func(w http.ResponseWriter, r *http.Request) {
 		chapterHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":75117,"number":` + strconv.Itoa(int(chapter.Load())) + `,"language":"en","createdAt":1783047602}],"meta":{"hasNext":false}}`))
+		jsonHandler(`{"data":[{"id":"c1","number":`+strconv.Itoa(int(chapter.Load()))+`,"language":"en","created_at":1783047602}],"meta":{"has_more":false}}`)(w, r)
 	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	server := newFakeSite(t, mux)
+	connector := newTestConnector(server.URL)
 
 	for poll := 0; poll < 3; poll++ {
 		if poll == 2 {
@@ -60,30 +55,24 @@ func TestMangaFireStaleCachedRecordHeals(t *testing.T) {
 	var detailHits atomic.Int32
 	var gone atomic.Bool
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/dkw", func(w http.ResponseWriter, r *http.Request) {
 		detailHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
 		hid := "dkw"
 		if gone.Load() {
 			hid = "dkx"
 		}
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"` + hid + `","slug":"one-piece","title":"One Piece"}}`))
+		jsonHandler(`{"data":{"id":"`+hid+`","slug":"one-piece","title":"One Piece"}}`)(w, r)
 	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", func(w http.ResponseWriter, r *http.Request) {
 		if gone.Load() {
-			http.NotFound(w, nil)
+			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":1,"number":10,"language":"en","createdAt":1783047602}],"meta":{"hasNext":false}}`))
+		jsonHandler(`{"data":[{"id":"c1","number":10,"language":"en","created_at":1783047602}],"meta":{"has_more":false}}`)(w, r)
 	})
-	mux.HandleFunc("/api/titles/dkx/chapters", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":2,"number":11,"language":"en","createdAt":1783047602}],"meta":{"hasNext":false}}`))
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	mux.HandleFunc(apiRoot+"/titles/dkx/chapters", jsonHandler(`{"data":[{"id":"c2","number":11,"language":"en","created_at":1783047602}],"meta":{"has_more":false}}`))
+	server := newFakeSite(t, mux)
+	connector := newTestConnector(server.URL)
 
 	if _, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece"); err != nil {
 		t.Fatal(err)
@@ -105,23 +94,17 @@ func TestMangaFireStaleCachedRecordHeals(t *testing.T) {
 func TestMangaFireCoverComesFromTheDetailRecordAlone(t *testing.T) {
 	var detailHits, chapterHits atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/dkw", func(w http.ResponseWriter, r *http.Request) {
 		detailHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","poster":{"medium":"https://static.example/m.webp","large":"https://static.example/l.webp"}}}`))
+		jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece","poster":{"medium":"https://static.example/m.webp","large":"https://static.example/l.webp"}}}`)(w, r)
 	})
-	mux.HandleFunc("/api/titles/med", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":2,"hid":"med","slug":"medium-only","title":"Medium Only","poster":{"medium":"https://static.example/only-m.webp"}}}`))
-	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/med", jsonHandler(`{"data":{"id":"med","slug":"medium-only","title":"Medium Only","poster":{"medium":"https://static.example/only-m.webp"}}}`))
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", func(w http.ResponseWriter, r *http.Request) {
 		chapterHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":75117,"number":1187,"language":"en","createdAt":1783047602}],"meta":{"hasNext":false}}`))
+		jsonHandler(`{"data":[{"id":"c1","number":1187,"language":"en","created_at":1783047602}],"meta":{"has_more":false}}`)(w, r)
 	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	server := newFakeSite(t, mux)
+	connector := newTestConnector(server.URL)
 	var resolver connectors.CoverURLResolver = connector
 
 	for attempt := 0; attempt < 2; attempt++ {

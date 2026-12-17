@@ -11,7 +11,7 @@ import (
 // Live smoke test against the real site. Run with: go test -tags live -run TestLive -v ./internal/connectors/native/mangafire
 func TestLiveMangaFire(t *testing.T) {
 	connector := NewConnector()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	if err := connector.HealthCheck(ctx); err != nil {
@@ -29,6 +29,10 @@ func TestLiveMangaFire(t *testing.T) {
 	}
 	t.Logf("resolved legacy: id=%s title=%q url=%s latest=%v cover=%s updated=%v related=%d",
 		resolved.SourceItemID, resolved.Title, resolved.URL, *resolved.LatestChapter, resolved.CoverImageURL, resolved.LastUpdatedAt, len(resolved.RelatedTitles))
+	if resolved.Metadata == nil || len(resolved.Metadata.Genres) == 0 {
+		t.Fatalf("expected series metadata, got %+v", resolved.Metadata)
+	}
+	t.Logf("metadata: %+v", *resolved.Metadata)
 
 	results, err := connector.SearchByTitle(ctx, "blue lock", 5)
 	if err != nil {
@@ -46,4 +50,19 @@ func TestLiveMangaFire(t *testing.T) {
 		t.Fatalf("resolve chapter url failed: %v", err)
 	}
 	t.Logf("chapter url: %s", chapterURL)
+
+	links, err := connector.CrossLinks(ctx, resolved.URL)
+	if err != nil {
+		t.Fatalf("cross links: %v", err)
+	}
+	t.Logf("cross links: %v", links)
+
+	updates, err := connector.RecentUpdates(ctx)
+	if err != nil {
+		t.Fatalf("recent updates: %v", err)
+	}
+	if len(updates) == 0 {
+		t.Fatalf("expected recent updates")
+	}
+	t.Logf("recent updates: %d rows, first %+v", len(updates), updates[0])
 }

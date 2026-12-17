@@ -3,8 +3,10 @@ package mangafire
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"sort"
@@ -16,22 +18,27 @@ import (
 	"github.com/gabriel/cross-site-tracker/backend/internal/searchutil"
 )
 
-// MangaFire rebuilt their site as a SPA backed by a JSON API under /api.
-// Manga pages moved from /manga/{slug}.{hid} to /title/{hid}-{slug} and reader
-// pages from /read/{slug}.{hid}/{lang}/chapter-{n} to
-// /title/{hid}-{slug}/chapter/{chapterId}, which is the form the site's own
-// chapter lists link to. Both path segments are cosmetic: the router keys on
-// the hid and the chapter id, so /title/{hid}/chapter/{chapterId} opens the
-// same page.
+// MangaFire is a SPA backed by a JSON API, under /api/v2 since the site's
+// relaunch on 2026-12-17 (the /api/titles routes before it now answer 404
+// "The route ... could not be found"). Requests are signed and answers sealed;
+// see signer.go. Title ids (hids) and slugs survived the relaunch.
 //
-// The legacy /read/... URLs still resolve, but only as a redirect to the series
-// page — the chapter part is dropped (verified 2026-09-01 on several titles).
-// That is why this connector deliberately does not implement
-// connectors.OfflineChapterLinker; see ResolveChapterURL.
+// Manga pages are /title/{hid}-{slug} (legacy /manga/{slug}.{hid}) and reader
+// pages /title/{hid}-{slug}/chapter/{chapterId}, which is the form the site's
+// own chapter lists link to; the chapter id is an opaque string since the
+// relaunch (it was a number). The router keys on the hid and the chapter id,
+// so both slugs are cosmetic.
+//
+// The legacy /read/... URLs redirect to the series page and drop the chapter
+// (verified 2026-09-01). That is why this connector deliberately does not
+// implement connectors.OfflineChapterLinker; see ResolveChapterURL.
 
 const (
 	canonicalHost    = "mangafire.to"
 	canonicalBaseURL = "https://" + canonicalHost
+
+	// apiRoot is where every API path lives.
+	apiRoot = "/api/v2"
 )
 
 // site is the connector's identity. Its Home is the origin every returned or
@@ -50,8 +57,8 @@ var site = connectors.Site{
 
 // chapterLanguage is the only language this connector reads. MangaFire hosts a
 // title in several languages at once and its title payload describes all of them
-// together: `latestChapter` is the highest number in *any* language, and
-// `chapterUpdatedAt` is when that chapter was uploaded. For a series whose
+// together: `latest_chapter` is the highest number in *any* language, and
+// `chapter_updated_at` is when that chapter was uploaded. For a series whose
 // Japanese raws run ahead of the English scanlation both fields describe a
 // release the English reader cannot read — Reiwa no Dara-san reported chapter
 // 57.5 from a Japanese batch six months old while English stood at 54 and had
@@ -61,6 +68,10 @@ var site = connectors.Site{
 // date this connector reports is derived from it.
 const chapterLanguage = "en"
 
+// titlesPageLimit is the most titles one listing page may ask for (more is a
+// 422 since the relaunch).
+const titlesPageLimit = 60
+
 // Connector reads MangaFire through its signed JSON API. The embedded Site
 // supplies Key, Name, Kind, the SiteInfo methods and the URL helpers; baseURL
 // is where requests go (the live site, or a test server).
@@ -68,7 +79,10 @@ type Connector struct {
 	connectors.Site
 	baseURL    string
 	httpClient *http.Client
-	signer     *signer
+
+	// keys are the API keys the vendored bundle carries (see signer.go and
+	// keys.go).
+	keys *keySource
 
 	// breaker classifies outages the shared per-host throttle cannot see
 	// (Cloudflare challenges, token rejections) and escalates its cooldown on
@@ -89,7 +103,7 @@ func NewConnector() *Connector {
 		Site:       site,
 		baseURL:    canonicalBaseURL,
 		httpClient: connectors.NewThrottledClient(),
-		signer:     newSigner(),
+		keys:       bundleKeys,
 		breaker:    connectors.NewEscalatingBreaker(cooldownRelapseWindow, maxCooldown),
 		details:    connectors.NewRecordCache[apiTitleDetail](connectors.SeriesRecordTTL),
 	}
@@ -111,7 +125,7 @@ func NewConnectorWithOptions(baseURL string, allowedHost []string, client *http.
 		Site:       identity,
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		httpClient: client,
-		signer:     newSigner(),
+		keys:       bundleKeys,
 		breaker:    connectors.NewEscalatingBreaker(cooldownRelapseWindow, maxCooldown),
 		details:    connectors.NewRecordCache[apiTitleDetail](connectors.SeriesRecordTTL),
 	}
@@ -123,23 +137,23 @@ type apiPoster struct {
 	Large  string `json:"large"`
 }
 
+// apiTitle is a title as the listing and the detail record both carry it.
 type apiTitle struct {
-	HID       string     `json:"hid"`
+	HID       string     `json:"id"`
 	Slug      string     `json:"slug"`
 	Title     string     `json:"title"`
 	Poster    *apiPoster `json:"poster"`
-	AltTitles []string   `json:"altTitles"`
+	AltTitles []string   `json:"alt_titles"`
 
-	// Mapped but deliberately never read: both describe every language at once
-	// (see chapterLanguage), so reporting them would hand the reader a chapter
-	// number and a date from a translation they do not follow. The English
-	// chapter listing is the source for both.
-	LatestChapter    *float64 `json:"latestChapter"`
-	ChapterUpdatedAt string   `json:"chapterUpdatedAt"`
+	// LatestChapter describes every language at once (see chapterLanguage),
+	// so a resolve never reports it; only the latest-updates feed reads it, as
+	// the hint a feed row is. Its companion chapter_updated_at is left
+	// unmapped for the same reason.
+	LatestChapter *float64 `json:"latest_chapter"`
 }
 
 type apiTitlesResponse struct {
-	Items []apiTitle `json:"items"`
+	Data []apiTitle `json:"data"`
 }
 
 type apiTitleDetailResponse struct {
@@ -147,60 +161,47 @@ type apiTitleDetailResponse struct {
 }
 
 type apiChapter struct {
-	ID        int64   `json:"id"`
-	Number    float64 `json:"number"`
-	Language  string  `json:"language"`
-	CreatedAt int64   `json:"createdAt"`
+	ID        chapterID `json:"id"`
+	Number    float64   `json:"number"`
+	Language  string    `json:"language"`
+	CreatedAt int64     `json:"created_at"`
+}
+
+// chapterID is a chapter's id in the reader URL: an opaque string since the
+// relaunch ("7me59zz"), a number before it. Either decodes.
+type chapterID string
+
+func (id *chapterID) UnmarshalJSON(data []byte) error {
+	var text string
+	if json.Unmarshal(data, &text) == nil {
+		*id = chapterID(strings.TrimSpace(text))
+		return nil
+	}
+	var number json.Number
+	if json.Unmarshal(data, &number) == nil {
+		*id = chapterID(number.String())
+		return nil
+	}
+	*id = ""
+	return nil
 }
 
 type apiMeta struct {
-	Page     int  `json:"page"`
-	PerPage  int  `json:"perPage"`
-	LastPage int  `json:"lastPage"`
-	Total    int  `json:"total"`
-	HasNext  bool `json:"hasNext"`
+	Page    int  `json:"page"`
+	Limit   int  `json:"limit"`
+	HasMore bool `json:"has_more"`
 }
 
 type apiChaptersResponse struct {
-	Items []apiChapter `json:"items"`
-	Meta  apiMeta      `json:"meta"`
+	Data []apiChapter `json:"data"`
+	Meta apiMeta      `json:"meta"`
 }
 
 func (c *Connector) HealthCheck(ctx context.Context) error {
 	params := url.Values{}
 	params.Set("limit", "1")
 	var response apiTitlesResponse
-	if err := c.fetchAPI(ctx, "/api/titles", params, &response); err != nil {
-		return err
-	}
-	return nil
-}
-
-// fetchAPI signs an API request and fetches it. path is the request path only
-// (e.g. "/api/titles/dkw"); params are the query params sent alongside the
-// mandatory `vrf` token. MangaFire returns 403 {"message":"Missing token."}
-// for any /api/titles* request without a valid vrf, so every such call routes
-// through here. The params signed are exactly the params sent (minus vrf), which
-// is what the server re-validates against.
-func (c *Connector) fetchAPI(ctx context.Context, path string, params url.Values, target any) error {
-	if params == nil {
-		params = url.Values{}
-	}
-
-	token, err := c.signer.Sign(path, params)
-	if err != nil {
-		return fmt.Errorf("sign mangafire request: %w", err)
-	}
-
-	query := url.Values{}
-	for key, values := range params {
-		for _, value := range values {
-			query.Add(key, value)
-		}
-	}
-	query.Set("vrf", token)
-
-	return c.fetchJSON(ctx, c.baseURL+path+"?"+query.Encode(), target)
+	return c.fetchAPI(ctx, apiRoot+"/titles", params, &response)
 }
 
 func (c *Connector) ResolveByURL(ctx context.Context, rawURL string) (*connectors.MangaResult, error) {
@@ -247,8 +248,7 @@ func (c *Connector) ResolveByURL(ctx context.Context, rawURL string) (*connector
 
 // ResolveCoverURL implements connectors.CoverURLResolver: the poster is on the
 // title's detail record, so the cover costs no chapters request — and no
-// request at all while the record is cached, which also spares the signer the
-// token each one needs.
+// request at all while the record is cached.
 func (c *Connector) ResolveCoverURL(ctx context.Context, rawURL string) (string, error) {
 	hid, _, err := c.parseTitleURL(rawURL)
 	if err != nil {
@@ -296,14 +296,14 @@ func (c *Connector) SearchByTitle(ctx context.Context, title string, limit int) 
 
 	params := url.Values{}
 	params.Set("keyword", query.Raw)
-	params.Set("limit", strconv.Itoa(query.Limit))
+	params.Set("limit", strconv.Itoa(min(query.Limit, titlesPageLimit)))
 	var response apiTitlesResponse
-	if err := c.fetchAPI(ctx, "/api/titles", params, &response); err != nil {
+	if err := c.fetchAPI(ctx, apiRoot+"/titles", params, &response); err != nil {
 		return nil, fmt.Errorf("search mangafire titles: %w", err)
 	}
 
-	results := make([]connectors.MangaResult, 0, len(response.Items))
-	for _, item := range response.Items {
+	results := make([]connectors.MangaResult, 0, len(response.Data))
+	for _, item := range response.Data {
 		if strings.TrimSpace(item.HID) == "" {
 			continue
 		}
@@ -331,10 +331,11 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 	}
 
 	// Chapters are paged newest-first, and a number can be uploaded more than
-	// once even within one language (a re-release, a second group). All entries
-	// sharing a number are contiguous, so we page until one dips *below* the
-	// target rather than stopping on the first match that happens to sit at the
-	// tail of a page. Recent chapters still resolve in a single page.
+	// once even within one language (an official release beside a scanlation,
+	// a second group). All entries sharing a number are contiguous, so we page
+	// until one dips *below* the target rather than stopping on the first match
+	// that happens to sit at the tail of a page. Recent chapters still resolve
+	// in a single page.
 	passedTarget := false
 	chapters, err := c.fetchChapters(ctx, hid, func(page []apiChapter) bool {
 		for i := range page {
@@ -361,7 +362,7 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 		slug = detail.Slug
 	}
 
-	return c.HomeURL() + "/title/" + titleKey(hid, slug) + "/chapter/" + strconv.FormatInt(match.ID, 10), nil
+	return c.HomeURL() + "/title/" + titleKey(hid, slug) + "/chapter/" + url.PathEscape(string(match.ID)), nil
 }
 
 // Deliberately NOT a connectors.OfflineChapterLinker. Until the SPA rebuild the
@@ -372,9 +373,9 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 // series page and drops the chapter, so a built link silently landed the reader
 // on the title — presented, worse, as a confirmed chapter link that badged the
 // card and moved its open-to-read button to MangaFire. The current reader URL
-// keys on the chapter's numeric id, which only the chapters endpoint knows, so
-// there is nothing left to build offline; a chapter here has to be resolved or
-// not linked at all.
+// keys on the chapter's id, which only the chapters endpoint knows, so there is
+// nothing left to build offline; a chapter here has to be resolved or not
+// linked at all.
 
 // parseTitleURL extracts the title hid (and slug when present) from both the
 // current /title/{hid}-{slug} URLs and the legacy /manga/{slug}.{hid} and
@@ -428,7 +429,7 @@ func (c *Connector) titleDetail(ctx context.Context, hid string) (*apiTitleDetai
 }
 
 func (c *Connector) fetchTitleDetail(ctx context.Context, hid string) (*apiTitleDetail, error) {
-	path := "/api/titles/" + hid
+	path := apiRoot + "/titles/" + url.PathEscape(hid)
 	var response apiTitleDetailResponse
 	if err := c.fetchAPI(ctx, path, nil, &response); err != nil {
 		return nil, err
@@ -464,7 +465,7 @@ const maxChapterPages = 60
 // language), so were `language` ever renamed the server-side filter alone would
 // quietly go back to mixing languages together.
 func (c *Connector) fetchChapters(ctx context.Context, hid string, stop func(page []apiChapter) bool) ([]apiChapter, error) {
-	path := "/api/titles/" + hid + "/chapters"
+	path := apiRoot + "/titles/" + url.PathEscape(hid) + "/chapters"
 	all := make([]apiChapter, 0, chaptersPageLimit)
 
 	for page := 1; page <= maxChapterPages; page++ {
@@ -480,8 +481,8 @@ func (c *Connector) fetchChapters(ctx context.Context, hid string, stop func(pag
 			return nil, err
 		}
 
-		kept := make([]apiChapter, 0, len(response.Items))
-		for _, item := range response.Items {
+		kept := make([]apiChapter, 0, len(response.Data))
+		for _, item := range response.Data {
 			if strings.EqualFold(strings.TrimSpace(item.Language), chapterLanguage) {
 				kept = append(kept, item)
 			}
@@ -491,7 +492,7 @@ func (c *Connector) fetchChapters(ctx context.Context, hid string, stop func(pag
 		if stop != nil && stop(kept) {
 			break
 		}
-		if !response.Meta.HasNext || len(response.Items) == 0 {
+		if !response.Meta.HasMore || len(response.Data) == 0 {
 			break
 		}
 	}
@@ -505,9 +506,10 @@ func (c *Connector) fetchChapters(ctx context.Context, hid string, stop func(pag
 // A title with no English chapters yields (nil, nil, nil) — absent, not an
 // error, and distinct from a fetch that failed.
 //
-// A number can be uploaded more than once (a re-release, a second group); the
-// shared accumulator keeps the first date it sees for the winning number rather
-// than the newest upload's, since a re-upload is not the release.
+// A number can be uploaded more than once (an official release beside a
+// scanlation, a second group); the shared accumulator keeps the first date it
+// sees for the winning number rather than the newest upload's, since a
+// re-upload is not the release.
 func (c *Connector) latestEnglishChapter(ctx context.Context, hid string) (*float64, *time.Time, error) {
 	// The listing is newest-first, so the highest number is on the first page.
 	chapters, err := c.fetchChapters(ctx, hid, func([]apiChapter) bool { return true })
@@ -569,10 +571,11 @@ func posterURL(item apiTitle) string {
 }
 
 // pickChapterEntry finds a chapter by number. fetchChapters has already narrowed
-// its input to chapterLanguage, so any match is one the reader can open.
+// its input to chapterLanguage, so any match is one the reader can open; an
+// entry without an id could not be linked, so it is passed over.
 func pickChapterEntry(chapters []apiChapter, chapter float64) *apiChapter {
 	for index := range chapters {
-		if connectors.SameChapter(chapters[index].Number, chapter) {
+		if chapters[index].ID != "" && connectors.SameChapter(chapters[index].Number, chapter) {
 			return &chapters[index]
 		}
 	}
@@ -597,34 +600,171 @@ func buildRelatedTitles(title string, slug string, altTitles []string) []string 
 	return searchutil.RelatedTitles(title, candidates)
 }
 
-func (c *Connector) fetchJSON(ctx context.Context, endpoint string, target any) error {
+// fetchAPI signs a request to path with params, fetches it and decodes the
+// answer into target.
+//
+// The token is computed over the request URI exactly as sent (path and the
+// encoded query, the vrf appended last), and the answer comes back sealed. A
+// token the API turns down opens the breaker: no retry clears it. Retired or
+// otherwise refused keys mean signer_bundle.js is out of date, which only a
+// refreshed bundle fixes, so that cooldown is long; an expired token is this
+// machine's clock, which may be put right sooner.
+func (c *Connector) fetchAPI(ctx context.Context, path string, params url.Values, target any) error {
+	requestURI := path
+	if encoded := params.Encode(); encoded != "" {
+		requestURI += "?" + encoded
+	}
+	separator := "?"
+	if strings.Contains(requestURI, "?") {
+		separator = "&"
+	}
+
+	keys, err := c.keys.get()
+	if err != nil {
+		c.breaker.Trip(staleBundleCooldown, "signer bundle unreadable (see signer_bundle.README.md)")
+		return err
+	}
+	endpoint := c.baseURL + requestURI + separator + "vrf=" + url.QueryEscape(keys.token(requestURI, time.Now()))
+
+	body, header, err := c.get(ctx, endpoint, "application/json")
+	var rejection *tokenRejectedError
+	if errors.As(err, &rejection) {
+		reason, cooldown := rejection.explain()
+		c.breaker.Trip(cooldown, reason)
+		return fmt.Errorf("mangafire rejected request token (%s): %w", reason, rejection.status)
+	}
+	if err != nil {
+		return err
+	}
+
+	plain, err := decodeAnswer(keys, header, body)
+	if errors.Is(err, errSealedBody) {
+		c.breaker.Trip(staleBundleCooldown, "answers no longer open with signer_bundle.js's keys (see signer_bundle.README.md)")
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(plain, target); err != nil {
+		return fmt.Errorf("decode response: %w", err)
+	}
+	return nil
+}
+
+// staleBundleCooldown is how long the connector stands down when the vendored
+// bundle's keys stop working: until a refreshed bundle is deployed nothing
+// changes, and the other sources cover the trackers meanwhile.
+const staleBundleCooldown = time.Hour
+
+// decodeAnswer returns a successful answer's JSON: opened when it comes
+// sealed (application/octet-stream), as is when it comes as plain JSON.
+func decodeAnswer(keys *apiKeys, header http.Header, body []byte) ([]byte, error) {
+	mediaType, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
+	switch mediaType {
+	case "application/octet-stream":
+		return keys.open(body)
+	case "application/json", "":
+		return body, nil
+	default:
+		return nil, fmt.Errorf("mangafire answered %s where JSON or a sealed payload was expected", mediaType)
+	}
+}
+
+// Token rejection codes the API sends with a 403.
+const (
+	tokenMissing = "missing_token"
+	tokenInvalid = "invalid_token"
+	tokenExpired = "token_expired"
+	tokenRetired = "key_retired"
+)
+
+// tokenRejectedError is a 403 the API explains as a token problem — not an IP
+// block or a Cloudflare challenge — kept apart so fetchAPI can name a stale
+// bundle or a wrong clock instead of reporting an outage.
+type tokenRejectedError struct {
+	code   string
+	status *connectors.HTTPStatusError
+}
+
+func (e *tokenRejectedError) Error() string {
+	return "mangafire rejected the request token (" + e.code + "): " + e.status.Error()
+}
+
+func (e *tokenRejectedError) Unwrap() error { return e.status }
+
+// explain names the rejection's cause for the breaker, and how long to stand
+// down for it.
+func (e *tokenRejectedError) explain() (string, time.Duration) {
+	switch e.code {
+	case tokenExpired:
+		return "signer token expired (is this machine's clock off by more than ten minutes?)", 2 * time.Minute
+	case tokenRetired:
+		return "MangaFire retired the keys in signer_bundle.js (key_retired): refresh it from the live site, see signer_bundle.README.md", staleBundleCooldown
+	}
+	return "signer token rejected (" + e.code + "; stale signer_bundle.js? see signer_bundle.README.md)", staleBundleCooldown
+}
+
+// parseTokenRejection reads a 403 body as the API's token error, nil when it
+// is something else. The JSON code is preferred; the message is the fallback,
+// for an answer that drops the code.
+func parseTokenRejection(body []byte, status *connectors.HTTPStatusError) *tokenRejectedError {
+	var answer struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &answer)
+	code := strings.ToLower(strings.TrimSpace(answer.Code))
+	switch code {
+	case tokenMissing, tokenInvalid, tokenExpired, tokenRetired:
+		return &tokenRejectedError{code: code, status: status}
+	}
+	message := strings.ToLower(answer.Message)
+	if message == "" {
+		message = strings.ToLower(string(body))
+	}
+	switch {
+	case strings.Contains(message, "token expired"):
+		return &tokenRejectedError{code: tokenExpired, status: status}
+	case strings.Contains(message, "missing token"):
+		return &tokenRejectedError{code: tokenMissing, status: status}
+	case strings.Contains(message, "invalid token"):
+		return &tokenRejectedError{code: tokenInvalid, status: status}
+	case strings.Contains(message, "out of date"):
+		return &tokenRejectedError{code: tokenRetired, status: status}
+	}
+	return nil
+}
+
+// get fetches endpoint and returns the body and headers of a 2xx answer. Any
+// other answer is an error, classified on the way: a token rejection comes back
+// as a *tokenRejectedError for fetchAPI to judge, a Cloudflare challenge or an
+// IP block opens the breaker, and a 429 is retried after a pause.
+func (c *Connector) get(ctx context.Context, endpoint string, accept string) ([]byte, http.Header, error) {
 	const maxAttempts = 3
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if remaining, reason := c.CooldownRemaining(); remaining > 0 {
 			// The same error the shared throttle returns for an open circuit,
 			// so callers classify both breakers identically.
-			return fmt.Errorf("mangafire %s: %w", reason, &connectors.SourceCoolingDownError{Host: canonicalHost, RetryAfter: remaining})
+			return nil, nil, fmt.Errorf("mangafire %s: %w", reason, &connectors.SourceCoolingDownError{Host: canonicalHost, RetryAfter: remaining})
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			return fmt.Errorf("create request: %w", err)
+			return nil, nil, fmt.Errorf("create request: %w", err)
 		}
 
 		req.Header.Set("User-Agent", connectors.BrowserUserAgent)
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Accept", accept)
 		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 		req.Header.Set("Referer", c.baseURL+"/")
 
 		// The response is handled by hand rather than through the shared fetch
 		// helpers because the error path needs the response headers and body
-		// (Retry-After, Cf-Mitigated, the token-rejection message) to classify
+		// (Retry-After, Cf-Mitigated, the token-rejection code) to classify
 		// what kind of 403 this was.
 		res, err := c.httpClient.Do(req)
 		if err != nil {
-			return fmt.Errorf("request failed: %w", err)
+			return nil, nil, fmt.Errorf("request failed: %w", err)
 		}
 
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
@@ -632,12 +772,9 @@ func (c *Connector) fetchJSON(ctx context.Context, endpoint string, target any) 
 			res.Body.Close()
 			c.breaker.NoteSuccess()
 			if readErr != nil {
-				return fmt.Errorf("read response body: %w", readErr)
+				return nil, nil, fmt.Errorf("read response body: %w", readErr)
 			}
-			if err := json.Unmarshal(rawBody, target); err != nil {
-				return fmt.Errorf("decode response: %w", err)
-			}
-			return nil
+			return rawBody, res.Header, nil
 		}
 
 		statusErr := &connectors.HTTPStatusError{StatusCode: res.StatusCode, URL: endpoint}
@@ -646,15 +783,8 @@ func (c *Connector) fetchJSON(ctx context.Context, endpoint string, target any) 
 		res.Body.Close()
 
 		if res.StatusCode == http.StatusForbidden {
-			// The API answers 403 {"message":"Missing token."/"Invalid token."}
-			// when the vrf token is absent or minted by a stale signer bundle —
-			// a signing problem, not an IP block. Surface it distinctly (and
-			// point at the refresh runbook) so it is not mistaken for a
-			// Cloudflare rate-limit; still back off to avoid hammering a
-			// rejection that will not clear until the bundle is refreshed.
-			if isTokenRejection(errBody) {
-				c.breaker.Trip(2*time.Minute, "signer token rejected (stale signer_bundle.js? see signer_bundle.README.md)")
-				return fmt.Errorf("mangafire rejected request token (stale signer_bundle.js? see signer_bundle.README.md): %w", statusErr)
+			if rejection := parseTokenRejection(errBody, statusErr); rejection != nil {
+				return nil, nil, rejection
 			}
 			// A managed Cloudflare challenge is a site-wide configuration
 			// change, not an IP block that lapses: waiting does not earn access,
@@ -663,13 +793,13 @@ func (c *Connector) fetchJSON(ctx context.Context, endpoint string, target any) 
 			// so it is not misread as a throttle that a retry would clear.
 			if isCloudflareChallenge(res.Header, errBody) {
 				c.breaker.Trip(30*time.Minute, "Cloudflare browser challenge — the site now requires interactive verification")
-				return fmt.Errorf("mangafire is behind a Cloudflare browser challenge and cannot be fetched programmatically: %w", statusErr)
+				return nil, nil, fmt.Errorf("mangafire is behind a Cloudflare browser challenge and cannot be fetched programmatically: %w", statusErr)
 			}
 			// Otherwise Cloudflare has rate limited the IP ("Access denied");
 			// retrying immediately only extends the block, so open the circuit
 			// and fail fast until the cooldown expires.
 			c.breaker.Trip(5*time.Minute, "rate limited")
-			return statusErr
+			return nil, nil, statusErr
 		}
 
 		if res.StatusCode == http.StatusTooManyRequests {
@@ -680,19 +810,19 @@ func (c *Connector) fetchJSON(ctx context.Context, endpoint string, target any) 
 				}
 				select {
 				case <-ctx.Done():
-					return ctx.Err()
+					return nil, nil, ctx.Err()
 				case <-time.After(delay):
 				}
 				continue
 			}
 			c.breaker.Trip(2*time.Minute, "rate limited")
-			return statusErr
+			return nil, nil, statusErr
 		}
 
-		return statusErr
+		return nil, nil, statusErr
 	}
 
-	return &connectors.HTTPStatusError{StatusCode: http.StatusTooManyRequests, URL: endpoint}
+	return nil, nil, &connectors.HTTPStatusError{StatusCode: http.StatusTooManyRequests, URL: endpoint}
 }
 
 // cooldownRelapseWindow is how soon after a cooldown expires a new one must
@@ -709,14 +839,6 @@ const maxCooldown = 6 * time.Hour
 // CooldownRemaining implements connectors.CooldownReporter.
 func (c *Connector) CooldownRemaining() (time.Duration, string) {
 	return c.breaker.Remaining()
-}
-
-// isTokenRejection reports whether a 403 body is the API's vrf-token error
-// ({"message":"Missing token."} / {"message":"Invalid token."}) rather than a
-// Cloudflare IP block, so the two can be surfaced and handled differently.
-func isTokenRejection(body []byte) bool {
-	lower := strings.ToLower(string(body))
-	return strings.Contains(lower, "missing token") || strings.Contains(lower, "invalid token")
 }
 
 // isCloudflareChallenge reports whether a 403 is Cloudflare's managed-challenge

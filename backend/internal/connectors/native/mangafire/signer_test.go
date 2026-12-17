@@ -1,79 +1,132 @@
 package mangafire
 
 import (
-	"net/url"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
-// TestSignerMatchesBrowserVectors pins the vendored bundle against tokens
-// captured from mangafire.to's own getProtectionToken in a real browser. If the
-// vendored signer_bundle.js is refreshed and MangaFire changed the algorithm,
-// these vectors must be recaptured (see signer_bundle.README.md).
-func TestSignerMatchesBrowserVectors(t *testing.T) {
-	s := newSigner()
+// liveSealedAnswer is the body /api/v2/titles?keyword=solo+leveling&limit=1
+// answered with on 2026-12-17, from the build signer_bundle.js was captured
+// from (window.__build "a110c4cf1797fcefd8f649b82b71cad1"): the nonce, then
+// AES-GCM over raw deflate.
+const liveSealedAnswer = "jiJ6IP/OeqcsVO9ZeDOERzy6KH1Ishx8w9Sxa2O7J2wZ6xZQhFy+9KfB4PAMt85lUNWNh2Wf2j/B2mXmfWb+9G6GkzlfZX6TIwVVd6azbvyyqvLJMD1Mf5IEFJEPfkmy+ad6tsZvGZjZ6d02aR6KBCukA+H5p3K5qCB7ZDqharmVCYc7G6IL1O+clVHLrZlScmQ110yOZcxsmjS0Pi2kmhnR3LQ0anZsA/ixTkeaDwhCVPcVLP2wIGmOzCwyNuFRmNdqIkpK3Xz4KFMOs5scsflO8wbAwV+espV+bwIRU2LZzCb+C2er2ESdbWjxZu2l+GXccZO6SUfRPtriOz0v1eB9smokJlR8ZauKLoT6j1mkM7egayRPx9v1zS1Q5demH1mxtZtEg431SkigLYJoMOzjnjIVUgsMHDgszTTM9gE="
 
-	cases := []struct {
-		name   string
-		path   string
-		params url.Values
-		want   string
-	}{
-		{
-			name: "detail empty params",
-			path: "/api/titles/ro8ro",
-			want: "8sK3xtqdFdus51h8lQ",
-		},
-		{
-			name:   "search keyword and limit",
-			path:   "/api/titles",
-			params: url.Values{"keyword": {"one piece"}, "limit": {"10"}},
-			want:   "8sK3xtqdFZfetBhus6bRApNr5zMeEWBTZ95f9C_GdK1ylw",
-		},
-		{
-			name:   "chapters full params",
-			path:   "/api/titles/ro8ro/chapters",
-			params: url.Values{"language": {"en"}, "sort": {"number"}, "order": {"desc"}, "page": {"1"}, "limit": {"20"}},
-			want:   "8sK3xtqdFdus51h8lRud6HKgmNeducC3cXf3M6aNrl37GsFk0UeStLtjxL_0j7VxNduE5gwu_vQ0ICoReXe-SZNFRR_7c6VgUw",
-		},
+// TestBundleReadsTheSitesKeys pins the vendored bundle against the live site:
+// it must hand back the key ID the site's tokens named and the keys that
+// opened the site's real answer. When signer_bundle.js is refreshed, recapture
+// the answer, the ID and the fingerprint from the same build (see
+// signer_bundle.README.md).
+func TestBundleReadsTheSitesKeys(t *testing.T) {
+	keys, err := readAPIKeys()
+	if err != nil {
+		t.Fatalf("read keys: %v", err)
+	}
+	if keys.id != "utl" {
+		t.Fatalf("key id = %q, want utl", keys.id)
+	}
+	if got := fingerprint(keys.sign); got != "10c5d33ace3a663f" {
+		t.Fatalf("signing key fingerprint = %s", got)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := s.Sign(tc.path, tc.params)
-			if err != nil {
-				t.Fatalf("sign: %v", err)
-			}
-			if got != tc.want {
-				t.Fatalf("token mismatch for %s\n got  %q\n want %q", tc.path, got, tc.want)
-			}
-		})
+	sealed, err := base64.StdEncoding.DecodeString(liveSealedAnswer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := keys.open(sealed)
+	if err != nil {
+		t.Fatalf("the keys must open the site's own answer: %v", err)
+	}
+	if !bytes.HasPrefix(plain, []byte(`{"data":[`)) || !bytes.Contains(plain, []byte(`"Solo Leveling"`)) {
+		t.Fatalf("opened answer is not the search it was: %.200s", plain)
 	}
 }
 
-// TestSignerParamOrderStable confirms the token is independent of param
-// insertion order (getProtectionToken canonicalizes params), which lets the
-// connector build the query string separately from signing.
-func TestSignerParamOrderStable(t *testing.T) {
-	s := newSigner()
+func fingerprint(key []byte) string {
+	sum := sha256.Sum256(key)
+	return hex.EncodeToString(sum[:8])
+}
 
-	a, err := s.Sign("/api/titles", url.Values{"keyword": {"x"}, "limit": {"5"}})
-	if err != nil {
-		t.Fatalf("sign a: %v", err)
+// The token's format, pinned: key ID, the ten-minute step in base 36, and the
+// first 12 bytes of HMAC-SHA256 over step "\n" path-and-query, base64url
+// without padding. The live site accepted tokens built this way on
+// 2026-12-17 (detail, chapters, search and the feed all answered 200).
+func TestTokenFormat(t *testing.T) {
+	keys := mustTestKeys("tst", 0x11, 0x22)
+	at := time.Unix(1797465600, 0) // 2026-12-17T00:00:00Z
+
+	token := keys.token("/api/v2/titles/dkw/chapters?language=en&page=1", at)
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] != "tst" {
+		t.Fatalf("token %q is not id.step.mac", token)
 	}
-	b, err := s.Sign("/api/titles", url.Values{"limit": {"5"}, "keyword": {"x"}})
-	if err != nil {
-		t.Fatalf("sign b: %v", err)
+	if want := strconv.FormatInt(1797465600/600, 36); parts[1] != want {
+		t.Fatalf("step %q, want %q", parts[1], want)
 	}
-	if a != b {
-		t.Fatalf("token changed with param order: %q vs %q", a, b)
+	if len(parts[2]) != 16 || strings.ContainsAny(parts[2], "+/=") {
+		t.Fatalf("mac %q is not 12 bytes of unpadded base64url", parts[2])
+	}
+	if token != "tst.1s7k0.xSFXUpS7Zgm3WWYs" {
+		t.Fatalf("token = %q", token)
+	}
+
+	// The same step signs alike; another step, path or query does not.
+	if again := keys.token("/api/v2/titles/dkw/chapters?language=en&page=1", at.Add(599*time.Second)); again != token {
+		t.Fatalf("the same step signed differently: %q vs %q", again, token)
+	}
+	for _, other := range []string{
+		keys.token("/api/v2/titles/dkw/chapters?language=en&page=1", at.Add(600*time.Second)),
+		keys.token("/api/v2/titles/dkw/chapters?language=en&page=2", at),
+		keys.token("/api/v2/titles/dkx/chapters?language=en&page=1", at),
+	} {
+		if other == token {
+			t.Fatalf("a different request signed the same: %q", other)
+		}
 	}
 }
 
-// TestSignerRefusesRepeatedParams: the signer can only sign one value per key
-// while the request would send all of them, so a repeated key must be refused
-// rather than signed under its first value.
-func TestSignerRefusesRepeatedParams(t *testing.T) {
-	if _, err := newSigner().Sign("/api/titles", url.Values{"keyword": {"a", "b"}}); err == nil {
-		t.Fatalf("expected a repeated query parameter to be refused")
+func TestOpenRoundTripAndTamper(t *testing.T) {
+	keys := mustTestKeys("tst", 0x11, 0x22)
+	plain := []byte(`{"data":{"id":"dkw","title":"One Piece"}}`)
+	sealed := sealForTest(t, keys, plain)
+
+	opened, err := keys.open(sealed)
+	if err != nil || !bytes.Equal(opened, plain) {
+		t.Fatalf("open = %q, %v; want the plaintext", opened, err)
+	}
+
+	tampered := append([]byte(nil), sealed...)
+	tampered[len(tampered)-1] ^= 1
+	for name, body := range map[string][]byte{
+		"tampered":   tampered,
+		"truncated":  sealed[:20],
+		"empty":      nil,
+		"other keys": sealForTest(t, mustTestKeys("tst", 0x11, 0x33), plain),
+		"plain json": plain,
+	} {
+		if _, err := keys.open(body); !errors.Is(err, errSealedBody) {
+			t.Fatalf("%s: open = %v, want errSealedBody", name, err)
+		}
+	}
+}
+
+func TestNewAPIKeysRefusesUnusableKeys(t *testing.T) {
+	good := bytes.Repeat([]byte{1}, apiKeyBytes)
+	for name, build := range map[string]func() (*apiKeys, error){
+		"no id":          func() (*apiKeys, error) { return newAPIKeys(" ", good, good) },
+		"id with a dot":  func() (*apiKeys, error) { return newAPIKeys("u.tl", good, good) },
+		"id with an amp": func() (*apiKeys, error) { return newAPIKeys("u&tl", good, good) },
+		"short sign key": func() (*apiKeys, error) { return newAPIKeys("utl", good[:16], good) },
+		"no open key":    func() (*apiKeys, error) { return newAPIKeys("utl", good, nil) },
+	} {
+		if _, err := build(); err == nil {
+			t.Fatalf("%s: expected an error", name)
+		}
 	}
 }

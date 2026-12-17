@@ -1,84 +1,129 @@
-# Vendored MangaFire request signer (`signer_bundle.js`)
+# Vendored MangaFire key bundle (`signer_bundle.js`)
 
-> **Status (2026-07-30): the signer is not the current problem — do not start here.**
-> MangaFire enabled a Cloudflare **managed challenge across the whole domain**.
-> Every path (`/`, `/title/…`, `/api/titles*`, even `/robots.txt`) answers `403`
-> with `Cf-Mitigated: challenge` and the "Just a moment…" interstitial, so no
-> request reaches the point where the `vrf` token is checked. Verified from two
-> unrelated networks, so it is not IP reputation, and a Chrome-JA3 `utls` client
-> (the fix that works for the freewebnovel connector) is challenged identically.
-> Getting past an interactive challenge is not something this project automates.
-> The connector detects this case and reports "Cloudflare browser challenge" with
-> a 30-minute cooldown, so it recovers on its own if MangaFire turns it off.
-> Recheck with:
->
-> ```
-> go test -tags live -run TestLive -count=1 ./internal/connectors/native/mangafire
-> ```
->
-> `-count=1` matters — otherwise Go replays a cached PASS from before the block.
-> Only follow the refresh runbook below once requests get far enough to return a
-> JSON `{"message":"Invalid token."}` again.
+MangaFire relaunched on **2026-12-17** (build `mf24`, `window.__build`
+`a110c4cf1797fcefd8f649b82b71cad1`). The old API (`/api/titles*`) is gone —
+every route answers `404 {"message":"The route api/titles could not be found."}`
+— and the new one lives under `/api/v2`. It is still a pure SPA: there is no
+server-rendered HTML to fall back on, so covers, chapters and the feed all come
+from the API.
 
-MangaFire's JSON API (`/api/titles*`) rejects any request without a valid `vrf`
-query-token, answering `403 {"message":"Missing token."}`. The token is produced
-client-side by `globalThis.getProtectionToken(path, paramsObject)`, a deterministic
-(chained-cipher) routine that MangaFire ships in an obfuscated bundle. There is no
-server-rendered HTML fallback — the site is a pure SPA — so the only way to read
-cover art or chapter lists is to present a valid token.
+## The protocol
 
-Rather than reverse-engineer the cipher (it is intentionally obfuscated and rotated),
-[`signer.go`](signer.go) runs MangaFire's *own* signer in a pure-Go JS engine
-(`goja`). `getProtectionToken` only touches a
-handful of host globals (a no-op `document.querySelector`, `navigator.appCodeName`,
-`localStorage`, `TextEncoder`, base64), all shimmed in `signer.go`. The tokens it
-mints are byte-identical to the browser's and are accepted by the live API.
+Every request carries a `vrf` query parameter, appended last:
+
+```
+vrf  = keyID "." step "." base64url(HMAC-SHA256(signKey, step "\n" requestURI)[:12])
+step = floor(unix seconds / 600), in base 36
+```
+
+`requestURI` is the path and query exactly as sent, without the `vrf`. The
+server accepts the current step and the one either side, and answers a bad
+token with `403` and a JSON `code`:
+
+| code            | meaning                                                         |
+|-----------------|-----------------------------------------------------------------|
+| `missing_token` | no `vrf`                                                        |
+| `invalid_token` | bad MAC (wrong key, or signed over another path or query)       |
+| `token_expired` | the step is two or more behind: this machine's clock is off     |
+| `key_retired`   | the key ID is not current: **this bundle is stale** (refresh it) |
+
+Every `2xx` answer is `application/octet-stream`: a 12-byte nonce, then
+AES-256-GCM (no additional data) over **raw deflate** of the JSON. Errors
+(`403`, `404`, `422`) come back as plain JSON. There is no User-Agent check.
+
+Limits measured on the day: the titles listing takes `limit` ≤ 60 and the
+chapters listing ≤ 200 (more answers `422`). Fields are snake_case, the title's
+hid is `id`, chapter ids are strings (`"7me59zz"`), and the reader URL is
+`/title/{hid}-{slug}/chapter/{chapterId}`.
+
+## Where the keys come from
+
+The key ID (`utl` on 2026-12-17) and both 32-byte keys (HMAC first, AES second)
+are compiled into MangaFire's VM-obfuscated `polyfill-*` chunk. Its namespace
+object (`vmO_cf0994` in this build) has `_readKeys()`, which returns
+`{ko: keyID, ja: Promise<HMAC key>, es: Promise<AES-GCM key>}` and builds them
+with `crypto.subtle.importKey("raw", …)`.
+
+The page also carries a sealed `window.__config`, but it does **not** feed the
+keys: the bundle reads the same keys with the real config, a garbage one or
+none. So the keys change only when MangaFire ships a new chunk, and then the API
+answers `key_retired` until this bundle is refreshed. Nothing the connector
+fetches at run time can stand in for that: running the live chunk would need
+`esbuild` in the server (goja cannot parse async generators), which was taken
+out of the binary on purpose (below).
+
+[`signer.go`](signer.go) runs the lowered bundle in `goja` once per process,
+with a shim that records the raw bytes handed to `importKey`; signing and
+opening are done in Go. The shim has to fix three goja gaps the bundle swallows
+silently (it then reads "no keys"):
+
+- `Uint8Array.from(string)` throws "Value is not an object" in goja and works in
+  browsers — patched to split the string first;
+- `URLSearchParams`, `FormData`, `Blob`, `XMLHttpRequest`, `fetch` and friends
+  must exist (stubs, or declared `undefined`) for the chunk to load;
+- the lowering must be strict (`"use strict";` prepended): sloppy mode applies
+  Annex-B function hoisting, which shadows the VM's constant pool.
+
+On a breaker trip the Source health panel shows the code: `key_retired` names
+this file, `token_expired` names the clock.
 
 ## The two files
 
-- `signer_bundle.js` is the upstream chunk, byte for byte. `goja` cannot parse
-  it as it comes (async generators, an ESM `export`).
-- `signer_bundle.lowered.js` is that chunk lowered by `esbuild` to ES2017, and
+- `signer_bundle.js` is the upstream chunk, byte for byte (`.gitattributes`
+  marks it `-text`: it has bare LFs, and the obfuscator's bytecode lives in
+  string literals). `goja` cannot parse it as it comes.
+- `signer_bundle.lowered.js` is that chunk lowered by `esbuild` to ES2017 and
   is what the server embeds and runs. It is **generated**: never edit it, and
-  never let Git convert its line endings (`.gitattributes` at the repository
-  root marks it `-text`).
+  never let Git convert its line endings (also `-text`). Before lowering, the
+  test replaces the chunk's one import (`import{n as e}from"./rolldown-runtime-….js"`,
+  rolldown's `__export` helper, inlined) and strips its `export{…}` — bundling
+  instead fails on the import's const binding.
 
 The lowering used to run inside the server, on the first MangaFire request of
 every process, which linked `esbuild` into the binary for that one call. It is
 done ahead of time now (2026-11): `esbuild` is imported only by the tests,
-which made the linux/arm64 server binary 4.7 MB smaller (38.1 MB to 33.4 MB)
-and spares the image build compiling it. `TestLoweredSignerBundleIsCurrent`
-lowers `signer_bundle.js` again on every test run and fails if the result is
-not the embedded file, so the two cannot drift — including after an `esbuild`
-upgrade that lowers differently, which is then regenerated on purpose.
+which made the linux/arm64 server binary 4.7 MB smaller (38.1 MB to 33.4 MB).
+`TestLoweredSignerBundleIsCurrent` lowers `signer_bundle.js` again on every test
+run and fails if the result is not the embedded file, so the two cannot drift.
 
 ## Provenance
 
-- File: `signer_bundle.js`
-- Source: `https://s.mfcdn.nl/build/mf/assets/polyfill-<hash>.js` (the `polyfill-*`
-  chunk referenced by MangaFire's `main-*` bundle; it is the chunk that defines
-  `getProtectionToken`/`dynamicEncrypt`).
-- Captured: 2026-07-23. Byte-for-byte upstream; do not hand-edit.
+- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxrg1ndtBlNeMmVb.js`
+  (369,462 bytes, SHA-256 `168C5CE4…6DD1F6`), imported by the page's `main-*.js`.
+- Captured: 2026-12-17. Byte for byte upstream; do not hand-edit.
 
 ## When to refresh
 
-If covers/chapters start failing again with `403 {"message":"Invalid token."}`
-(as opposed to `"Missing token."`), MangaFire has rotated the signer/key and this
-bundle is stale. To refresh:
+When the connector reports `key_retired` (or `invalid_token`, or answers that
+no longer open), MangaFire has shipped new keys. To refresh:
 
-1. Open https://mangafire.to in a browser, view the network tab, and find the
-   loaded `polyfill-*.js` chunk (or read the `main-*.js` bundle for the chunk name).
-   Confirm it defines the signer: `grep getProtectionToken`.
-2. Download it and overwrite `signer_bundle.js`.
-3. Regenerate the lowered copy the server embeds (from `backend/`):
+1. Open https://mangafire.to, and find the `polyfill-*.js` chunk in the network
+   tab (or in the `main-*.js` imports). Confirm it is the right one: its plain
+   text names `_readKeys` and `_signRequest` (the rest hides in the VM).
+2. Download it and overwrite `signer_bundle.js` (keep its bytes: no editor
+   re-save).
+3. Regenerate the lowered copy (from `backend/`):
 
    ```
    go test ./internal/connectors/native/mangafire/ -run TestLoweredSignerBundleIsCurrent -update-signer
    ```
 
-   Commit both files together. Skipping this step fails the same test without
-   the flag, in `go test ./...` and in CI.
-4. Run the signer tests (`go test ./internal/connectors/native/mangafire/ -run Signer`).
-   They pin known `(path, params) -> token` vectors; update them from the
-   browser (`getProtectionToken(path, params)` in the console) if the algorithm
-   changed, and confirm a live token is accepted.
+   If it no longer loads, the chunk's import or export changed shape: adjust
+   `signerRuntimeImport` / `signerExports` in `signer_lowered_test.go`.
+4. Recapture `TestBundleReadsTheSitesKeys`'s vectors from the same build: a
+   sealed answer (base64 of the body of any `2xx` API call made with the new
+   keys), the key ID and the signing key's fingerprint. The test then proves the
+   bundle reads the keys that open the site's real answers.
+5. Check against the live site:
+
+   ```
+   go test -tags live -run TestLive -count=1 -v ./internal/connectors/native/mangafire
+   ```
+
+   `-count=1` matters — otherwise Go replays a cached PASS.
+
+Cloudflare: MangaFire has put the whole domain behind a managed challenge
+before (2026-07, 2026-08). That answers `403` with `Cf-Mitigated: challenge` on
+every path, before any token is looked at; the connector reports it as a
+"Cloudflare browser challenge" and stands down on its own. It is not a bundle
+problem — do not refresh anything for it.

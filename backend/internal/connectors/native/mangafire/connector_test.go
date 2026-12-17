@@ -2,54 +2,69 @@ package mangafire
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/gabriel/cross-site-tracker/backend/internal/connectors"
 )
 
-func newFakeAPIServer(t *testing.T) *httptest.Server {
+// The payloads below mirror the live API's shapes, captured from /api/v2 on
+// 2026-12-17: snake_case fields, the hid under "id", string chapter ids,
+// {"id","name"} label lists, a {average,count} rating and a links list.
+const (
+	onePieceSearchRow = `{"id":"dkw","slug":"one-piece","url":"/title/dkw-one-piece","title":"One Piece","type":"manga","status":"releasing","content_rating":"safe","poster":{"small":"https://cdn.example/op@100.jpg","medium":"https://cdn.example/op@280.jpg","large":"https://cdn.example/op.jpg"},"latest_chapter":1188,"chapter_updated_at":1783300000,"year":1997,"rank":3,"rated_avg":9.12}`
+
+	onePieceDetail = `{"data":{"id":"dkw","slug":"one-piece","url":"/title/dkw-one-piece","title":"One Piece","type":"manga","status":"releasing","content_rating":"safe",
+		"poster":{"small":"https://cdn.example/op@100.jpg","medium":"https://cdn.example/op@280.jpg","large":"https://cdn.example/op.jpg"},
+		"latest_chapter":1188,"chapter_updated_at":1783300000,"year":1997,"rank":3,"rated_avg":9.12,
+		"alt_titles":["ワンピース","One Piece. Большой куш","Pirate Legacy"],
+		"synopsis_html":"Gol D. Roger was known as the &quot;Pirate King&quot;. <br>\nHis last words sent the world to sea.<br>\n<br>\nThe Great Pirate Era begins.",
+		"rating":{"average":9.12,"count":4821},"follows":120000,"languages":["en","ja","fr"],"has_volumes":true,
+		"links":[{"site":"mal","name":"MyAnimeList","host":"myanimelist.net","url":"https://myanimelist.net/manga/13/"}],"mal_id":"13","anilist_id":"30013",
+		"genres":[{"id":1,"name":"Action"},{"id":2,"name":"Adventure"},{"id":5,"name":"Comedy"}],
+		"themes":[{"id":31,"name":"Pirates"},{"id":32,"name":"Super Power"}],
+		"demographics":[{"id":40,"name":"Shounen"}],
+		"formats":[{"id":9,"name":"Long Strip"}],
+		"tags":[{"id":3,"name":"pirates"}],
+		"authors":[{"id":7,"name":"ODA Eiichiro"}],
+		"artists":[{"id":8,"name":"Oda Eiichiro"}]}}`
+
+	// Every language, regardless of the `language` param: the API ignores
+	// params it does not recognise, so the connector's own filter has to be
+	// what keeps other languages out.
+	onePieceChapters = `{"data":[
+		{"id":"8k0018z","number":1188,"name":"raw","volume":null,"language":"ja","type":"official","created_at":1783300000,"updated_at":1783300000},
+		{"id":"75ll77z","number":1187,"name":"The Cause","volume":null,"language":"en","type":"unofficial","created_at":1783047602,"updated_at":1783047602},
+		{"id":"74p244z","number":1186,"name":"Encore une fois","volume":null,"language":"fr","type":"unofficial","created_at":1782659714,"updated_at":1782659714},
+		{"id":"746o702","number":1186,"name":"One More Time","volume":null,"language":"en","type":"official","created_at":1782777604,"updated_at":1782777604}
+	],"meta":{"page":1,"limit":200,"has_more":false,"language":"en"}}`
+)
+
+func newFakeAPIServer(t *testing.T) *fakeSite {
 	t.Helper()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		keyword := r.URL.Query().Get("keyword")
-		switch keyword {
+		switch r.URL.Query().Get("keyword") {
 		case "", "one", "piece":
-			_, _ = w.Write([]byte(`{"items":[
-				{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","type":"manga","status":"releasing","year":1997,"rating":9.1,"genres":[{"id":1,"title":"Action"}],"poster":{"small":"https://cdn.example/op@100.jpg","medium":"https://cdn.example/op@280.jpg","large":"https://cdn.example/op.jpg"},"latestChapter":1187,"chapterUpdatedAt":"2d ago","url":"/title/dkw-one-piece"},
-				{"id":2,"hid":"oo4","slug":"one-punch-man","title":"One-Punch Man","poster":{"medium":"https://cdn.example/opm@280.jpg"},"latestChapter":264,"chapterUpdatedAt":"1mo ago","url":"/title/oo4-one-punch-man"}
-			],"meta":{"total":2}}`))
+			_, _ = w.Write([]byte(`{"data":[` + onePieceSearchRow + `,
+				{"id":"oo4","slug":"one-punch-man","url":"/title/oo4-one-punch-man","title":"One-Punch Man","poster":{"medium":"https://cdn.example/opm@280.jpg"},"latest_chapter":264,"chapter_updated_at":1780000000}
+			],"meta":{"page":1,"limit":10,"has_more":false}}`))
 		default:
-			_, _ = w.Write([]byte(`{"items":[],"meta":{"total":0}}`))
+			_, _ = w.Write([]byte(`{"data":[],"meta":{"page":1,"limit":10,"has_more":false}}`))
 		}
 	})
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// The metadata fields mirror the live record's shape (verified on
-		// /api/titles/mv3r7 in 2026-11): id/title objects for every label list,
-		// HTML with <br> breaks in synopsisHtml, a 0-10 rating.
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","type":"manga","status":"releasing","contentRating":"safe","poster":{"small":"https://cdn.example/op@100.jpg","medium":"https://cdn.example/op@280.jpg","large":"https://cdn.example/op.jpg"},"latestChapter":1187,"year":1997,"rank":3,"chapterUpdatedAt":"2d ago","url":"/title/dkw-one-piece","synopsisHtml":"Gol D. Roger was known as the &quot;Pirate King&quot;. <br>\nHis last words sent the world to sea.<br>\n<br>\nThe Great Pirate Era begins.","altTitles":["ワンピース","One Piece. Большой куш","Pirate Legacy"],"rating":9.12,"ratingCount":4821,"follows":120000,"links":{"mal":"https://myanimelist.net/manga/13/"},"malId":"13","anilistId":"30013","genres":[{"id":1,"title":"Action"},{"id":2,"title":"Adventure"},{"id":5,"title":"Comedy"}],"themes":[{"id":31,"title":"Pirates"},{"id":32,"title":"Super Power"}],"demographics":[{"id":40,"title":"Shounen"}],"authors":[{"id":7,"title":"ODA Eiichiro"}],"artists":[{"id":8,"title":"Oda Eiichiro"}]}}`))
-	})
-	// Serves every language regardless of the `language` param, mirroring the
-	// API's habit of ignoring params it does not recognise: the connector's own
-	// filter has to be what keeps other languages out.
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[
-			{"id":8000188,"number":1188,"name":"raw","language":"ja","type":"official","createdAt":1783300000},
-			{"id":7511775,"number":1187,"name":"The Cause","language":"en","type":"unofficial","createdAt":1783047602},
-			{"id":7452440,"number":1186,"name":"Encore une fois","language":"fr","type":"unofficial","createdAt":1782659714},
-			{"id":7462702,"number":1186,"name":"One More Time","language":"en","type":"official","createdAt":1782777604}
-		]}`))
-	})
+	mux.HandleFunc(apiRoot+"/titles/dkw", jsonHandler(onePieceDetail))
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", jsonHandler(onePieceChapters))
 
-	return httptest.NewServer(mux)
+	return newFakeSite(t, mux)
 }
 
 // The Japanese raws lead the English release, which is the shape that made
@@ -59,9 +74,7 @@ func newFakeAPIServer(t *testing.T) *httptest.Server {
 // latter, and date it from the English upload rather than the raw's.
 func TestMangaFireReportsEnglishChapterNotSiteWideLatest(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece")
 	if err != nil {
@@ -86,19 +99,11 @@ func TestMangaFireReportsEnglishChapterNotSiteWideLatest(t *testing.T) {
 // poller then leaves the tracker's stored progress alone.
 func TestMangaFireReportsNoChapterWhenNoEnglishRelease(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/jpn", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":9,"hid":"jpn","slug":"raws-only","title":"Raws Only","latestChapter":57.5,"chapterUpdatedAt":"6mos ago"}}`))
-	})
-	mux.HandleFunc("/api/titles/jpn/chapters", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"items":[{"id":1,"number":57.5,"language":"ja","createdAt":1768103689}],"meta":{"hasNext":false}}`))
-	})
+	mux.HandleFunc(apiRoot+"/titles/jpn", jsonHandler(`{"data":{"id":"jpn","slug":"raws-only","title":"Raws Only","latest_chapter":57.5,"chapter_updated_at":1768103689}}`))
+	mux.HandleFunc(apiRoot+"/titles/jpn/chapters", jsonHandler(`{"data":[{"id":"a1","number":57.5,"language":"ja","created_at":1768103689}],"meta":{"has_more":false}}`))
+	server := newFakeSite(t, mux)
 
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/jpn-raws-only")
 	if err != nil {
@@ -129,15 +134,20 @@ func TestMangaFireSkipsInvalidChapterNumbers(t *testing.T) {
 	}{
 		{
 			name: "junk number above the real latest",
-			items: `{"id":3,"number":20240501,"language":"en","createdAt":1783300000},
-				{"id":2,"number":54,"language":"en","createdAt":1783047602},
-				{"id":1,"number":53,"language":"en","createdAt":1782659714}`,
+			items: `{"id":"c3","number":20240501,"language":"en","created_at":1783300000},
+				{"id":"c2","number":54,"language":"en","created_at":1783047602},
+				{"id":"c1","number":53,"language":"en","created_at":1782659714}`,
 			wantChapter: 54,
 			wantRelease: 1783047602,
 		},
 		{
 			name:     "only a prologue numbered 0",
-			items:    `{"id":1,"number":0,"language":"en","createdAt":1782659714}`,
+			items:    `{"id":"c1","number":0,"language":"en","created_at":1782659714}`,
+			wantNone: true,
+		},
+		{
+			name:     "a oneshot without a number",
+			items:    `{"id":"c1","number":null,"language":"en","created_at":1782659714}`,
 			wantNone: true,
 		},
 	}
@@ -145,18 +155,11 @@ func TestMangaFireSkipsInvalidChapterNumbers(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece"}}`))
-			})
-			mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"items":[` + tc.items + `],"meta":{"hasNext":false}}`))
-			})
-			server := httptest.NewServer(mux)
-			defer server.Close()
+			mux.HandleFunc(apiRoot+"/titles/dkw", jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece"}}`))
+			mux.HandleFunc(apiRoot+"/titles/dkw/chapters", jsonHandler(`{"data":[`+tc.items+`],"meta":{"has_more":false}}`))
+			server := newFakeSite(t, mux)
 
-			connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+			connector := newTestConnector(server.URL)
 			resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece")
 			if err != nil {
 				t.Fatalf("resolve failed: %v", err)
@@ -182,29 +185,39 @@ func TestMangaFireSkipsInvalidChapterNumbers(t *testing.T) {
 // the poller would take at face value.
 func TestMangaFireChapterFetchFailureIsAnError(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","latestChapter":1187,"chapterUpdatedAt":"2d ago"}}`))
-	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(apiRoot+"/titles/dkw", jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece","latest_chapter":1187}}`))
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	})
+	server := newFakeSite(t, mux)
 
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	if _, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece"); err == nil {
 		t.Fatalf("expected an unreadable chapter listing to fail the resolve")
 	}
 }
 
+// A title the API does not know answers 404 in plain JSON, unsealed; the
+// resolve reports it as not found, which the poller tells apart from an outage.
+func TestMangaFireUnknownTitleIsNotFound(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(apiRoot+"/titles/x1zpv", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Title not found."}`))
+	})
+	server := newFakeSite(t, mux)
+
+	_, err := newTestConnector(server.URL).ResolveByURL(context.Background(), "https://mangafire.to/title/x1zpv")
+	if !connectors.IsNotFound(err) {
+		t.Fatalf("expected a not-found error, got %v", err)
+	}
+}
+
 func TestMangaFireConnector(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	if err := connector.HealthCheck(context.Background()); err != nil {
 		t.Fatalf("health check failed: %v", err)
@@ -256,9 +269,7 @@ func TestMangaFireConnector(t *testing.T) {
 
 func TestMangaFireConnectorResolvesLegacyMangaURL(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	resolved, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/manga/one-piecee.dkw")
 	if err != nil {
@@ -274,9 +285,7 @@ func TestMangaFireConnectorResolvesLegacyMangaURL(t *testing.T) {
 
 func TestMangaFireConnectorSearchByTitle(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	results, err := connector.SearchByTitle(context.Background(), "one", 10)
 	if err != nil {
@@ -318,14 +327,31 @@ func TestMangaFireConnectorSearchByTitle(t *testing.T) {
 	}
 }
 
+// The listing refuses a limit above 60 with a 422, so a larger search is
+// asked for 60.
+func TestMangaFireSearchCapsTheLimit(t *testing.T) {
+	var limit string
+	mux := http.NewServeMux()
+	mux.HandleFunc(apiRoot+"/titles", func(w http.ResponseWriter, r *http.Request) {
+		limit = r.URL.Query().Get("limit")
+		jsonHandler(`{"data":[],"meta":{"has_more":false}}`)(w, r)
+	})
+	server := newFakeSite(t, mux)
+
+	if _, err := newTestConnector(server.URL).SearchByTitle(context.Background(), "one piece", 500); err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if asked, err := strconv.Atoi(limit); err != nil || asked < 1 || asked > titlesPageLimit {
+		t.Fatalf("asked for limit=%q, the listing allows 1..%d", limit, titlesPageLimit)
+	}
+}
+
 // TestMangaFireSearchDropsUnrelatedResults pins the shared post-filter: the API
 // answers "piece" with One-Punch Man as well, which matches neither the title,
 // the slug nor an alternate title, so it is not returned.
 func TestMangaFireSearchDropsUnrelatedResults(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	results, err := connector.SearchByTitle(context.Background(), "piece", 10)
 	if err != nil {
@@ -338,9 +364,7 @@ func TestMangaFireSearchDropsUnrelatedResults(t *testing.T) {
 
 func TestMangaFireConnectorResolveChapterURL(t *testing.T) {
 	server := newFakeAPIServer(t)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	for _, sourceURL := range []string{
 		"https://mangafire.to/title/dkw-one-piece",
@@ -350,13 +374,33 @@ func TestMangaFireConnectorResolveChapterURL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve chapter url failed for %s: %v", sourceURL, err)
 		}
-		if chapterURL != "https://mangafire.to/title/dkw-one-piece/chapter/7462702" {
+		if chapterURL != "https://mangafire.to/title/dkw-one-piece/chapter/746o702" {
 			t.Fatalf("expected english chapter entry to win for %s, got %s", sourceURL, chapterURL)
 		}
 	}
 
 	if _, err := connector.ResolveChapterURL(context.Background(), "https://mangafire.to/title/dkw-one-piece", 9999); err == nil {
 		t.Fatalf("expected error for unknown chapter")
+	}
+}
+
+// Chapter ids are strings since the relaunch and were numbers before it; both
+// decode, and anything else leaves the entry without an id (unlinkable)
+// rather than failing the listing.
+func TestMangaFireChapterIDDecodesEitherShape(t *testing.T) {
+	for raw, want := range map[string]chapterID{
+		`"7me59zz"`: "7me59zz",
+		`7511775`:   "7511775",
+		`null`:      "",
+		`{"x":1}`:   "",
+	} {
+		var entry apiChapter
+		if err := json.Unmarshal([]byte(`{"id":`+raw+`,"number":3}`), &entry); err != nil {
+			t.Fatalf("%s: the entry must decode, got %v", raw, err)
+		}
+		if entry.ID != want || entry.Number != 3 {
+			t.Fatalf("%s: id %q number %v, want %q and 3", raw, entry.ID, entry.Number, want)
+		}
 	}
 }
 
@@ -405,23 +449,18 @@ func TestMangaFireRereadsChapterListingOnEveryResolve(t *testing.T) {
 	latestEnglish := 1187
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/titles/dkw", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Frozen: the Japanese raws lead, so neither field moves when English
-		// gains a chapter.
-		_, _ = w.Write([]byte(`{"data":{"id":1,"hid":"dkw","slug":"one-piece","title":"One Piece","latestChapter":1200,"chapterUpdatedAt":"6mos ago"}}`))
-	})
-	mux.HandleFunc("/api/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
+	// Frozen: the Japanese raws lead, so neither field moves when English
+	// gains a chapter.
+	mux.HandleFunc(apiRoot+"/titles/dkw", jsonHandler(`{"data":{"id":"dkw","slug":"one-piece","title":"One Piece","latest_chapter":1200,"chapter_updated_at":1768103689}}`))
+	mux.HandleFunc(apiRoot+"/titles/dkw/chapters", func(w http.ResponseWriter, _ *http.Request) {
 		chapterRequests++
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"items":[{"id":75117,"number":%d,"language":"en","createdAt":%d}],"meta":{"hasNext":false}}`,
-			latestEnglish, 1783047602+latestEnglish)
+		_, _ = fmt.Fprintf(w, `{"data":[{"id":"c%d","number":%d,"language":"en","created_at":%d}],"meta":{"has_more":false}}`,
+			latestEnglish, latestEnglish, 1783047602+latestEnglish)
 	})
+	server := newFakeSite(t, mux)
 
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	first, err := connector.ResolveByURL(context.Background(), "https://mangafire.to/title/dkw-one-piece")
 	if err != nil {
@@ -460,7 +499,7 @@ func TestMangaFireConnectorCoolsDownAfterForbidden(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	connector := NewConnectorWithOptions(server.URL, []string{"mangafire.to"}, &http.Client{Timeout: 5 * time.Second})
+	connector := newTestConnector(server.URL)
 
 	if err := connector.HealthCheck(context.Background()); err == nil {
 		t.Fatalf("expected error on forbidden response")
@@ -492,12 +531,12 @@ func TestMangaFireConnectorCoolsDownAfterForbidden(t *testing.T) {
 // chapter link on a MangaFire-served card to the series page. The connector used
 // to build /read/{slug}.{hid}/en/chapter-{n} from a stored series URL with no
 // network; the site now redirects that path to the series page and drops the
-// chapter, and the reader URL that replaced it keys on a numeric chapter id only
-// the chapters endpoint knows. Implementing OfflineChapterLinker again would
-// hand the resolver's second tier a link that opens the wrong page while
-// claiming to be a confirmed chapter — so the absence is the fix, and it is
-// pinned here rather than left to be re-added by someone reading the old
-// scheme in git history.
+// chapter, and the reader URL that replaced it keys on a chapter id only the
+// chapters endpoint knows. Implementing OfflineChapterLinker again would hand
+// the resolver's second tier a link that opens the wrong page while claiming
+// to be a confirmed chapter — so the absence is the fix, and it is pinned here
+// rather than left to be re-added by someone reading the old scheme in git
+// history.
 func TestMangaFireBuildsNoOfflineChapterLink(t *testing.T) {
 	var connector any = NewConnector()
 

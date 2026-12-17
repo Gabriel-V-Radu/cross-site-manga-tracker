@@ -11,27 +11,28 @@ import (
 )
 
 // recentTitlesLimit is how many titles one read of the latest-updates listing
-// asks for. Measured 2026-11-09, a hundred titles reached back about four
-// hours (the home page's own thirty, about two).
-const recentTitlesLimit = 100
+// asks for: the most a page may hold since the relaunch (60). Measured
+// 2026-12-17, sixty titles reached back about four hours — the feed is read
+// every few minutes.
+const recentTitlesLimit = titlesPageLimit
 
 var _ connectors.UpdateFeed = (*Connector)(nil)
 
 // RecentUpdates implements connectors.UpdateFeed from the listing behind the
-// home page's "Latest Updates": the same signed /api/titles endpoint search
-// uses, ordered by chapter_updated_at.
+// site's "Recently updated": the same signed titles endpoint search uses,
+// ordered by chapter_updated_at (order[chapter_updated_at]=desc, the object
+// the site's own browse page sends for sort=chapter_updated_at:desc).
 //
-// Two things make its rows hints and nothing more, which is all a feed row is
-// asked to be. The chapter number is the title payload's latestChapter, the
-// highest in any language (see chapterLanguage), so for a title whose raws run
-// ahead it names a chapter the English reader cannot open, and it does not
-// move when an English chapter lands behind it; such a title is left to its
-// other sites' feeds and to its ordinary turn here. And the rows carry no
-// timestamp, only "37m ago".
+// Its rows are hints and nothing more, which is all a feed row is asked to
+// be. The chapter number is the title payload's latest_chapter, the highest in
+// any language (see chapterLanguage), so for a title whose raws run ahead it
+// names a chapter the English reader cannot open, and it does not move when an
+// English chapter lands behind it; such a title is left to its other sites'
+// feeds and to its ordinary turn here. The row's date, chapter_updated_at,
+// belongs to that same cross-language chapter, so it is not passed on.
 //
-// The site's own request also filters by content_rating[] and genres_ex[],
-// sent as repeated keys; the signer signs one value per key, and the listing
-// answers without them.
+// The site's own request also filters by content rating and excluded genres;
+// the listing answers without them.
 func (c *Connector) RecentUpdates(ctx context.Context) ([]connectors.SeriesUpdate, error) {
 	params := url.Values{}
 	params.Set("order[chapter_updated_at]", "desc")
@@ -39,12 +40,12 @@ func (c *Connector) RecentUpdates(ctx context.Context) ([]connectors.SeriesUpdat
 	params.Set("limit", strconv.Itoa(recentTitlesLimit))
 
 	var response apiTitlesResponse
-	if err := c.fetchAPI(ctx, "/api/titles", params, &response); err != nil {
+	if err := c.fetchAPI(ctx, apiRoot+"/titles", params, &response); err != nil {
 		return nil, fmt.Errorf("fetch mangafire latest updates: %w", err)
 	}
 
 	var rows connectors.FeedRows
-	for _, item := range response.Items {
+	for _, item := range response.Data {
 		if item.LatestChapter == nil {
 			continue
 		}

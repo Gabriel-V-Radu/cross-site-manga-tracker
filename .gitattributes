@@ -3,3 +3,7 @@
 # core.autocrlf on, a Windows checkout would rewrite its line endings and the
 # comparison (and the embedded bytes) would differ from Linux and CI.
 backend/internal/connectors/native/mangafire/signer_bundle.lowered.js -text
+# The upstream chunk it is lowered from is kept byte for byte too: it has bare
+# LFs, and a CRLF checkout would change the lowering (and anything inside a
+# string literal, the obfuscator's bytecode included).
+backend/internal/connectors/native/mangafire/signer_bundle.js -text
