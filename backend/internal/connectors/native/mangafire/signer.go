@@ -64,11 +64,13 @@ const (
 	tokenMACBytes = 12
 	// apiKeyBytes is the bundle's _KEY_LENGTH, for both keys.
 	apiKeyBytes = 32
-	// readKeysTimeout bounds one run of the bundle, which is otherwise
-	// trusted to finish: it is someone else's code, and a change in it must
-	// not hang a poll.
-	readKeysTimeout = 20 * time.Second
 )
+
+// readKeysTimeout bounds one run of the bundle, which is otherwise trusted to
+// finish: it is someone else's code, and a change in it must not hang a poll.
+// A run takes about 1.5 s on a desktop and a few on the Pi, once per process.
+// A variable only so race builds of the tests can raise it (signer_race_test.go).
+var readKeysTimeout = time.Minute
 
 // signerHostShim is the browser the bundle believes it runs in: just the
 // globals it touches while loading and while reading its keys. It does no
