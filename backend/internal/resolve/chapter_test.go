@@ -245,6 +245,67 @@ func TestFetchChapterURLOriginSiteOutranksAggregators(t *testing.T) {
 	}
 }
 
+// newPreferredReaderResolver wires the chain of a MangaFire-primary tracker as
+// the library carries most of them: MangaFire primary (the preferred tier,
+// carrying chapters up to mangafireLatest), then ComicK and MangaHub (up to
+// 100) as alternates. With blocked set, MangaFire cannot be asked at all.
+func newPreferredReaderResolver(t *testing.T, mangafireLatest float64, blocked bool) (*ChapterLinkResolver, []repository.TrackerSourceRef) {
+	t.Helper()
+	registry := connectors.NewRegistry()
+	var mangafire connectors.Connector = cappedResolverConnector{mirrorConnector{key: "mangafire", siteTier: siteTier{rank: connectors.ReaderRankPreferred}}, mangafireLatest}
+	if blocked {
+		mangafire = blockedConnector{key: "mangafire", siteTier: siteTier{rank: connectors.ReaderRankPreferred}}
+	}
+	for _, connector := range []connectors.Connector{
+		mangafire,
+		mirrorConnector{key: "comick", siteTier: siteTier{rank: connectors.ReaderRankInfoFloor}},
+		cappedResolverConnector{mirrorConnector{key: "mangahub", siteTier: siteTier{rank: connectors.ReaderRankFreshAggregator}}, 100},
+	} {
+		if err := registry.Register(connector); err != nil {
+			t.Fatalf("register %s stub: %v", connector.Key(), err)
+		}
+	}
+	alternates := []repository.TrackerSourceRef{
+		{SourceKey: "comick", SourceURL: "https://comick.example/comic/a"},
+		{SourceKey: "mangahub", SourceURL: "https://mangahub.example/manga/a"},
+	}
+	return newChapterTestResolver(t, registry), alternates
+}
+
+// TestFetchChapterURLPrefersMangaFireOverMangaHub pins the user's choice of
+// reader (2026-12-18): a chapter both carry opens on MangaFire. Before it,
+// MangaHub ranked above, and nearly every card badged MangaHub.
+func TestFetchChapterURLPrefersMangaFireOverMangaHub(t *testing.T) {
+	resolver, alternates := newPreferredReaderResolver(t, 100, false)
+
+	chapterURL, err := resolver.fetch(context.Background(), 0, "mangafire", "https://mangafire.example/title/a", 99, alternates)
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if chapterURL != "https://mangafire.example/title/a/chapter-99" {
+		t.Fatalf("expected MangaFire to serve a chapter both carry, got %q", chapterURL)
+	}
+}
+
+// TestFetchChapterURLMangaHubServesWhatMangaFireCannot pins that preferring
+// MangaFire costs no chapter: one it has not listed yet, or any while it
+// cannot be asked (a challenge, retired keys), opens on MangaHub as before.
+func TestFetchChapterURLMangaHubServesWhatMangaFireCannot(t *testing.T) {
+	for name, blocked := range map[string]bool{"not carried yet": false, "unreachable": true} {
+		t.Run(name, func(t *testing.T) {
+			resolver, alternates := newPreferredReaderResolver(t, 98, blocked)
+
+			chapterURL, err := resolver.fetch(context.Background(), 0, "mangafire", "https://mangafire.example/title/a", 99, alternates)
+			if err != nil {
+				t.Fatalf("resolve failed: %v", err)
+			}
+			if chapterURL != "https://mangahub.example/manga/a/chapter-99" {
+				t.Fatalf("expected MangaHub to serve what MangaFire cannot, got %q", chapterURL)
+			}
+		})
+	}
+}
+
 // newReaderPriorityResolver wires the three sources of the reading chain the
 // way a tracker whose primary is a challenge-blocked, offline-linkable
 // default-tier site carries them: that site primary, ComicK and MangaHub
@@ -497,7 +558,8 @@ func TestInvalidateSourceDropsPreferredLookups(t *testing.T) {
 }
 
 // TestOrderReaderCandidates pins the ranking itself: origin scanlator sites
-// first, then MangaHub, ComicK last, everything else keeps its incoming order.
+// first, then MangaFire (the user's preferred reader), then MangaHub, ComicK
+// last, everything else keeps its incoming order.
 // It runs against the connector set the app actually ships, since that is where
 // the tiers are published — a connector that changes its rank sends readers to
 // a worse site, and this is where that shows up.
@@ -518,7 +580,7 @@ func TestOrderReaderCandidates(t *testing.T) {
 	for _, candidate := range candidates {
 		got = append(got, candidate.SourceKey)
 	}
-	want := []string{"asuracomic", "flamecomics", "mangahub", "mangafire", "mangaupdates", "mangadex", "comick"}
+	want := []string{"asuracomic", "flamecomics", "mangafire", "mangahub", "mangaupdates", "mangadex", "comick"}
 	for index := range want {
 		if got[index] != want[index] {
 			t.Fatalf("unexpected order %v, want %v", got, want)

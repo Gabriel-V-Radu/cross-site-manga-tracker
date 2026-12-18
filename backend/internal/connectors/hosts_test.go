@@ -132,11 +132,12 @@ func TestSameSite(t *testing.T) {
 // lower is better, and the info floor must stay last so a source nobody wants
 // to read on never wins over a real reader.
 func TestReaderRankOrdering(t *testing.T) {
-	if ReaderRankOrigin >= ReaderRankFreshAggregator ||
+	if ReaderRankOrigin >= ReaderRankPreferred ||
+		ReaderRankPreferred >= ReaderRankFreshAggregator ||
 		ReaderRankFreshAggregator >= ReaderRankDefault ||
 		ReaderRankDefault >= ReaderRankInfoFloor {
-		t.Fatalf("reader ranks are out of order: origin=%d fresh=%d default=%d floor=%d",
-			ReaderRankOrigin, ReaderRankFreshAggregator, ReaderRankDefault, ReaderRankInfoFloor)
+		t.Fatalf("reader ranks are out of order: origin=%d preferred=%d fresh=%d default=%d floor=%d",
+			ReaderRankOrigin, ReaderRankPreferred, ReaderRankFreshAggregator, ReaderRankDefault, ReaderRankInfoFloor)
 	}
 	// A connector that publishes no rank at all gets Go's zero value, which is
 	// the origin tier — the registry's own tests rely on the constants being

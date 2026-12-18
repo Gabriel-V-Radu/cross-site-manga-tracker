@@ -393,7 +393,8 @@ func resolveChapterURLFromConnector(parent context.Context, resolver connectors.
 // connector says it reads rather than a second table here that could disagree
 // with it. Origin scanlator sites go first: for their own series they are where
 // chapters appear before any aggregator mirrors them, and their readers are the
-// best of the chain. Then the fresh aggregators, then the remaining reader
+// best of the chain. Then the aggregator the user prefers to read on
+// (MangaFire), then the fresh aggregators (MangaHub), then the remaining reader
 // sites in their incoming order. The info floor ranks last: those sites always
 // have the chapter page, which makes them the reliable fallback, but their
 // readers are the worst of the chain — see fetch for how the floor is only

@@ -60,15 +60,20 @@ const (
 	// are where chapters appear before any aggregator mirrors them, and their
 	// readers are the best of the chain.
 	ReaderRankOrigin = 0
+	// ReaderRankPreferred marks the aggregator whose reader the user chose to
+	// read on ahead of the fresh aggregators: MangaFire, since 2026-12-18. It
+	// is asked right after the origin sites; when it does not carry a chapter
+	// yet, or cannot be reached, its turn passes to the tiers below as before.
+	ReaderRankPreferred = 1
 	// ReaderRankFreshAggregator marks aggregators fresh enough to beat the
 	// default tier (English-only, same-day uploads).
-	ReaderRankFreshAggregator = 1
+	ReaderRankFreshAggregator = 2
 	// ReaderRankDefault is every other readable site, kept in incoming order.
-	ReaderRankDefault = 2
+	ReaderRankDefault = 3
 	// ReaderRankInfoFloor marks sources nobody wants to read on: they take
 	// part in the chain only after every readable site and offline-built link
 	// failed, valued because they always carry the chapter page.
-	ReaderRankInfoFloor = 3
+	ReaderRankInfoFloor = 4
 )
 
 // SiteInfo is the optional metadata a connector publishes about the site it

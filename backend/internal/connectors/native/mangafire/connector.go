@@ -45,14 +45,15 @@ const (
 // stored URL is built on: deliberately the production host rather than
 // baseURL, which is where requests go (a test server in tests), while the URLs
 // handed back are stored in trackers and opened by the reader's browser, so
-// they must always point at the real site. MangaFire is a readable aggregator
-// in the default tier.
+// they must always point at the real site. MangaFire is the reader the user
+// prefers among the aggregators, so the reading chain asks it ahead of MangaHub
+// (see connectors.ReaderRankPreferred).
 var site = connectors.Site{
 	SiteKey:   "mangafire",
 	SiteName:  "MangaFire",
 	SiteHosts: []string{canonicalHost},
 	Home:      canonicalBaseURL,
-	Rank:      connectors.ReaderRankDefault,
+	Rank:      connectors.ReaderRankPreferred,
 }
 
 // chapterLanguage is the only language this connector reads. MangaFire hosts a

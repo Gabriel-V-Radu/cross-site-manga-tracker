@@ -35,8 +35,9 @@ var hostKeyMappings = map[string]string{
 }
 
 // readerRanks pins the reading-chain tiering: origin scanlator sites publish
-// chapters first, MangaHub is the aggregator fresh enough to beat the default
-// tier, and ComicK is the floor nobody wants to read on but which always
+// chapters first, MangaFire is the reader the user prefers among aggregators,
+// MangaHub is the aggregator fresh enough to beat the default tier, and ComicK
+// is the floor nobody wants to read on but which always
 // carries the page. The dashboard orders a tracker's linked sources by these,
 // so a changed rank silently sends readers to a worse site.
 var readerRanks = map[string]int{
@@ -45,7 +46,7 @@ var readerRanks = map[string]int{
 	"mangahub":     connectors.ReaderRankFreshAggregator,
 	"comick":       connectors.ReaderRankInfoFloor,
 	"mangadex":     connectors.ReaderRankDefault,
-	"mangafire":    connectors.ReaderRankDefault,
+	"mangafire":    connectors.ReaderRankPreferred,
 	"mgeko":        connectors.ReaderRankDefault,
 	"webtoons":     connectors.ReaderRankDefault,
 	"freewebnovel": connectors.ReaderRankDefault,
