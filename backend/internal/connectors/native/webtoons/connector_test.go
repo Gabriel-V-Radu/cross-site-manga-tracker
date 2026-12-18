@@ -15,33 +15,71 @@ import (
 	"github.com/gabriel/cross-site-tracker/backend/internal/connectors"
 )
 
+// webtoonsOriginalCard is one Originals card of the live search page's markup
+// (2026-12-18).
+func webtoonsOriginalCard(titleNo int, path string, title string, thumb string) string {
+	return fmt.Sprintf(`<li>
+	<a href="https://www.webtoons.com/en/%[2]s/list?title_no=%[1]d"
+	   class="link _card_item" data-title-no="%[1]d" data-webtoon-type="WEBTOON">
+		<div class="image_wrap" data-title-unsuitable-for-children="false" data-title-unsuitable-for-children-skin="harmful_black_skin1">
+			<img src="%[4]s" width="192" height="249" alt="">
+<div class="badge_area _badge_area">
+</div>
+		</div>
+		<div class="info_text">
+			<strong class="title">%[3]s</strong>
+			<div class="author">honeyskein / damcho</div>
+			<div class="view_count">16M Views</div>
+		</div>
+	</a>
+</li>`, titleNo, path, title, thumb)
+}
+
+// webtoonsCanvasCard is one Canvas card of the live search page's markup
+// (2026-12-18), which spells the link's attributes in another order.
+func webtoonsCanvasCard(titleNo int, slug string, title string, thumb string) string {
+	return fmt.Sprintf(`<li>
+	<a href="https://www.webtoons.com/en/canvas/%[2]s/list?title_no=%[1]d" class="link _card_item"
+	   data-title-no="%[1]d" data-webtoon-type="CHALLENGE">
+		<div class="image_wrap" data-title-unsuitable-for-children="true" data-title-unsuitable-for-children-skin="harmful_black_skin1">
+			<img src="%[4]s" width="192" height="192" alt="">
+<div class="badge_area">
+		<span class="badge_up2">UP</span>
+</div>
+		</div>
+		<div class="info_text">
+			<strong class="title">%[3]s</strong>
+			<div class="author">PeaCh88</div>
+			<div class="view_count">3M Views</div>
+		</div>
+	</a>
+</li>`, titleNo, slug, title, thumb)
+}
+
+// webtoonsSearchPage lays cards out the way the live search page does: an
+// Originals section, then a Canvas one.
+func webtoonsSearchPage(originals []string, canvas []string) string {
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<body>
+	<div class="section_header"><div class="section_title_area"><h2 class="section_title">ORIGINALS</h2></div></div>
+	<ul class="webtoon_list">%s</ul>
+	<div class="section_header"><div class="section_title_area"><h2 class="section_title">CANVAS</h2></div>
+		<a href="/en/search/canvas?keyword=x" class="button_view_all _more_area_canvas">View all</a>
+	</div>
+	<ul class="webtoon_list type_small">%s</ul>
+</body>
+</html>`, strings.Join(originals, "\n"), strings.Join(canvas, "\n"))
+}
+
 func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/en/search/immediate", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{
-  "result": {
-    "query": "Maybe Meant to Be",
-    "searchedList": [
-      {
-        "titleNo": 4208,
-        "title": "Maybe Meant to Be",
-        "thumbnailMobile": "/20251108_267/176254899384398Kaq_JPEG/Thumb_Square_4208.jpg",
-        "authorNameList": ["damcho","honeyskein"],
-        "representGenre": "ROMANCE",
-        "searchMode": "TITLE"
-      },
-      {
-        "titleNo": 4208,
-        "title": "damcho",
-        "thumbnailMobile": "",
-        "authorNameList": ["damcho"],
-        "representGenre": "ROMANCE",
-        "searchMode": "AUTHOR"
-      }
-    ]
-  },
-  "success": true
-}`))
+	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
+		// The page also lists titles it matched by an author's name.
+		_, _ = w.Write([]byte(webtoonsSearchPage([]string{
+			webtoonsOriginalCard(4208, "romance/maybe-meant-to-be", "Maybe Meant to Be", "https://webtoon-phinf.pstatic.net/20251108_267/176254899384398Kaq_JPEG/4208.jpg?type=q90"),
+			webtoonsOriginalCard(5000, "romance/damchos-other-series", "Damcho's Other Series", "https://webtoon-phinf.pstatic.net/5000.jpg?type=q90"),
+		}, nil)))
 	})
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, r *http.Request) {
 		titleNo := r.URL.Query().Get("titleNo")
@@ -250,11 +288,15 @@ func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 // TestWebtoonsEpisodeListWithoutEpisodesFailsResolveButNotSearch pins the
 // pulled-title case: the episode list lands on the home page (200, no episode
 // rows). The poll path must report a failed resolve rather than a successful
-// check, while search keeps the hit built from the search API's own fields.
+// check, while search keeps the hit built from the search page's own card:
+// its title (entities unescaped), its link, and its thumbnail moved onto the
+// image host that serves without the site's Referer.
 func TestWebtoonsEpisodeListWithoutEpisodesFailsResolveButNotSearch(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/en/search/immediate", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"result":{"searchedList":[{"titleNo":4208,"title":"Maybe Meant to Be","thumbnailMobile":"/thumb.jpg","searchMode":"TITLE"}]},"success":true}`))
+	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(webtoonsSearchPage([]string{
+			webtoonsOriginalCard(4208, "romance/maybe-meant-to-be", "Maybe Meant to Be &#39;25", "https://webtoon-phinf.pstatic.net/20250204_159/thumb.jpg?type=q90"),
+		}, nil)))
 	})
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`
@@ -285,11 +327,17 @@ func TestWebtoonsEpisodeListWithoutEpisodesFailsResolveButNotSearch(t *testing.T
 	if len(results) != 1 {
 		t.Fatalf("expected the search hit to survive, got %d results", len(results))
 	}
-	if results[0].Title != "Maybe Meant to Be" {
-		t.Fatalf("expected the search API title, got %q", results[0].Title)
+	if results[0].Title != "Maybe Meant to Be '25" {
+		t.Fatalf("expected the search card's title, got %q", results[0].Title)
 	}
-	if results[0].URL != "https://www.webtoons.com/episodeList?titleNo=4208" {
-		t.Fatalf("expected the canonical episode list URL, got %q", results[0].URL)
+	if results[0].URL != "https://www.webtoons.com/en/romance/maybe-meant-to-be/list?title_no=4208" {
+		t.Fatalf("expected the search card's link, got %q", results[0].URL)
+	}
+	if want := "https://swebtoon-phinf.pstatic.net/20250204_159/thumb.jpg?type=q90"; results[0].CoverImageURL != want {
+		t.Fatalf("expected cover %s, got %s", want, results[0].CoverImageURL)
+	}
+	if results[0].SourceItemID != "4208" || results[0].SelfPublished {
+		t.Fatalf("expected an Original with item id 4208, got %q (self-published %v)", results[0].SourceItemID, results[0].SelfPublished)
 	}
 	if results[0].LatestChapter != nil {
 		t.Fatalf("expected no chapter, got %v", *results[0].LatestChapter)
@@ -324,6 +372,13 @@ func TestWebtoonsResolveKeepsOnlyAURLNamingTheSameTitle(t *testing.T) {
 		{
 			name:      "canonical on another site",
 			canonical: "https://example.com/list?title_no=4208",
+			want:      "https://www.webtoons.com/episodeList?titleNo=4208",
+		},
+		{
+			// Canvas numbers its titles apart from Originals, so the same
+			// number there is another series.
+			name:      "canonical naming the number in Canvas",
+			canonical: "https://www.webtoons.com/en/canvas/other/list?title_no=4208",
 			want:      "https://www.webtoons.com/episodeList?titleNo=4208",
 		},
 	}
@@ -487,12 +542,14 @@ func TestWebtoonsResolveChapterURLPagesTheSluggedList(t *testing.T) {
 
 // TestWebtoonsApostropheTitleIsNotCutOff pins that a raw apostrophe inside a
 // double-quoted og:title stays part of the title. Search replaces the search
-// API's title with the page's, so a cut-off page title ("A Villain") used to
-// overwrite a correct one.
+// page's title with the series page's, so a cut-off page title ("A Villain")
+// used to overwrite a correct one.
 func TestWebtoonsApostropheTitleIsNotCutOff(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/en/search/immediate", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"result":{"searchedList":[{"titleNo":5000,"title":"A Villain's Will to Survive","thumbnailMobile":"/thumb.jpg","searchMode":"TITLE"}]},"success":true}`))
+	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(webtoonsSearchPage([]string{
+			webtoonsOriginalCard(5000, "fantasy/a-villains-will-to-survive", "A Villain&#39;s Will to Survive", "https://webtoon-phinf.pstatic.net/thumb.jpg"),
+		}, nil)))
 	})
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`<html><head>
@@ -716,8 +773,10 @@ func TestWebtoonsCompletedFreePreviewReportsNoChapter(t *testing.T) {
 
 	var fetches atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("/en/search/immediate", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"result":{"query":"Lore Olympus","searchedList":[{"titleNo":1320,"title":"Lore Olympus","thumbnailMobile":"/thumb.jpg","authorNameList":["Rachel Smythe"],"representGenre":"ROMANCE","searchMode":"TITLE"}]},"success":true}`))
+	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(webtoonsSearchPage([]string{
+			webtoonsOriginalCard(1320, "romance/lore-olympus", "Lore Olympus", "https://webtoon-phinf.pstatic.net/thumb.jpg"),
+		}, nil)))
 	})
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, r *http.Request) {
 		fetches.Add(1)
@@ -857,6 +916,181 @@ func TestWebtoonsFreePreviewDetection(t *testing.T) {
 				t.Fatalf("expected no date without a chapter, got %v", resolved.LastUpdatedAt)
 			}
 		})
+	}
+}
+
+// webtoonsCanvasListPage is a Canvas episode list cut down from the live page
+// (Step by step, 2026-12-18): a canonical on /en/canvas/, rows whose viewer
+// links carry the reading language and whose dates sit on their own line, the
+// creator's EDIT link inside each row, and no schedule line.
+func webtoonsCanvasListPage(titleNo int, slug string, title string, episodes ...int) string {
+	var rows strings.Builder
+	for _, episode := range episodes {
+		fmt.Fprintf(&rows, `
+<li class="_episodeItem detail_list_item" id="episode_%[3]d" data-episode-no="%[3]d">
+<a href="https://www.webtoons.com/en/canvas/%[2]s/episode-%[3]d/viewer?title_no=%[1]d&episode_no=%[3]d&readingLanguageCode=en" class="detail_list_link">
+		<span class="subj"><span>EPISODE %[3]d</span></span>
+		<span class="date">
+		Dec %[3]d, 2025
+		</span>
+	</a>
+	<span class="manage">
+		<a href="#" data-episode-no="%[3]d" class="btn_type6 _btnEpisodeEdit">EDIT</a>
+	</span>
+</li>`, titleNo, slug, episode)
+	}
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<head>
+	<link rel="canonical" href="https://www.webtoons.com/en/canvas/%[2]s/list?title_no=%[1]d" />
+	<meta property="og:title" content="%[3]s" />
+	<meta property="og:image" content="https://swebtoon-phinf.pstatic.net/canvas/%[1]d/thumbnail.jpg" />
+	<meta property="com-linewebtoon:webtoon:author" content="PeaCh88" />
+</head>
+<body>
+	<div class="detail_body challenge">
+		<div class="detail_list_area">
+			<ul id="_listUl" class="detail_list">%[4]s
+			</ul>
+		</div>
+	</div>
+	<script>window.__episodeListState__ = { shareComponentParam : { isChallenge : true, fbRefresh : "1797608598000" } }; var logParam = { representGenre: 'ROMANCE' };</script>
+</body>
+</html>`, titleNo, slug, title, rows.String())
+}
+
+// TestWebtoonsSearchFindsCanvasTitles pins the reported miss: "Step by step"
+// is a Canvas series, which the search API (Originals only) never returned.
+// The search page lists it after the Originals, and a Canvas title resolves,
+// polls and links its chapters through the Canvas list. Canvas numbers its
+// titles apart from Originals — 8196 is one of each on the live site — so the
+// two hits sharing a number are two series, each read from its own list.
+func TestWebtoonsSearchFindsCanvasTitles(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/en/search", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("keyword") != "Step by step" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(webtoonsSearchPage(
+			[]string{webtoonsOriginalCard(8196, "drama/step-by-step", "Step by Step", "https://webtoon-phinf.pstatic.net/original.jpg?type=q90")},
+			[]string{
+				webtoonsCanvasCard(8196, "step-by-step", "Step by step", "https://webtoon-phinf.pstatic.net/canvas.jpg?type=q90"),
+				webtoonsCanvasCard(1017187, "a-step-by-step-guide", "a step-by-step guide on how to gouge out your eyes", "https://webtoon-phinf.pstatic.net/other.jpg?type=q90"),
+				webtoonsCanvasCard(630617, "my-cute-step-sister", "MY CUTE STEP SISTER", "https://webtoon-phinf.pstatic.net/sister.jpg?type=q90"),
+			},
+		)))
+	})
+	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("titleNo") != "8196" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(webtoonsEpisodeListPage("Step by Step", "", "", "", webtoonsEpisodeRow(8196, 120, "Dec 1, 2026"))))
+	})
+	mux.HandleFunc("/challenge/episodeList", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("titleNo") {
+		case "8196":
+			_, _ = w.Write([]byte(webtoonsCanvasListPage(8196, "step-by-step", "Step by step", 26, 25, 24)))
+		case "1017187":
+			_, _ = w.Write([]byte(webtoonsCanvasListPage(1017187, "a-step-by-step-guide", "a step-by-step guide on how to gouge out your eyes", 3)))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	connector := NewConnectorWithOptions(server.URL, []string{"webtoons.com"}, &http.Client{Timeout: 5 * time.Second})
+
+	results, err := connector.SearchByTitle(context.Background(), "Step by step", 8)
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	// "MY CUTE STEP SISTER" lacks a word of the query.
+	var got []string
+	for _, result := range results {
+		latest := "none"
+		if result.LatestChapter != nil {
+			latest = strconv.FormatFloat(*result.LatestChapter, 'f', -1, 64)
+		}
+		got = append(got, fmt.Sprintf("%s|%s|%v|%s", result.SourceItemID, result.Title, result.SelfPublished, latest))
+	}
+	want := []string{
+		"8196|Step by Step|false|120",
+		"canvas-8196|Step by step|true|26",
+		"canvas-1017187|a step-by-step guide on how to gouge out your eyes|true|3",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("search results:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	canvasURL := "https://www.webtoons.com/en/canvas/step-by-step/list?title_no=8196"
+	if results[1].URL != canvasURL {
+		t.Fatalf("expected the Canvas page %s, got %s", canvasURL, results[1].URL)
+	}
+
+	resolved, err := connector.ResolveByURL(context.Background(), canvasURL)
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if resolved.SourceItemID != "canvas-8196" || resolved.URL != canvasURL || !resolved.SelfPublished {
+		t.Fatalf("expected the Canvas title, got %q at %s (self-published %v)", resolved.SourceItemID, resolved.URL, resolved.SelfPublished)
+	}
+	if resolved.LatestChapter == nil || *resolved.LatestChapter != 26 {
+		t.Fatalf("expected latest chapter 26, got %v", resolved.LatestChapter)
+	}
+	if resolved.LastUpdatedAt == nil || resolved.LastUpdatedAt.Format("2006-01-02") != "2025-12-26" {
+		t.Fatalf("expected the newest row's date 2025-12-26, got %v", resolved.LastUpdatedAt)
+	}
+	if resolved.Metadata == nil || strings.Join(resolved.Metadata.Genres, "|") != "Romance" || resolved.Metadata.Status != "" {
+		t.Fatalf("expected genre Romance and no status, got %+v", resolved.Metadata)
+	}
+
+	chapterURL, err := connector.ResolveChapterURL(context.Background(), canvasURL, 25)
+	if err != nil {
+		t.Fatalf("resolve chapter url failed: %v", err)
+	}
+	if want := "https://www.webtoons.com/en/canvas/step-by-step/episode-25/viewer?title_no=8196&episode_no=25&readingLanguageCode=en"; chapterURL != want {
+		t.Fatalf("expected %s, got %s", want, chapterURL)
+	}
+	if _, err := connector.ResolveChapterURL(context.Background(), canvasURL, 27); !errors.Is(err, connectors.ErrChapterNotFound) {
+		t.Fatalf("expected an episode past the newest to be not carried, got %v", err)
+	}
+}
+
+// TestWebtoonsTitleRefReadsTheCatalogue pins which URLs name a Canvas title:
+// the section sits first or behind the language code, under its current name
+// or its old one, and an Original's slug never counts.
+func TestWebtoonsTitleRefReadsTheCatalogue(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want titleRef
+	}{
+		{"https://www.webtoons.com/en/romance/maybe-meant-to-be/list?title_no=4208", titleRef{no: 4208}},
+		{"https://www.webtoons.com/episodeList?titleNo=4208", titleRef{no: 4208}},
+		{"https://www.webtoons.com/en/drama/canvas/list?title_no=77", titleRef{no: 77}},
+		{"https://www.webtoons.com/en/canvas/step-by-step/list?title_no=1127362", titleRef{no: 1127362, canvas: true}},
+		{"https://m.webtoons.com/en/canvas/step-by-step/list?title_no=1127362", titleRef{no: 1127362, canvas: true}},
+		{"https://www.webtoons.com/en/canvas/step-by-step/episode-24/viewer?title_no=1127362&episode_no=26", titleRef{no: 1127362, canvas: true}},
+		{"https://www.webtoons.com/en/challenge/step-by-step/list?title_no=1127362", titleRef{no: 1127362, canvas: true}},
+		{"https://www.webtoons.com/challenge/episodeList?titleNo=1127362", titleRef{no: 1127362, canvas: true}},
+	}
+	connector := NewConnectorWithOptions("https://www.webtoons.com", []string{"webtoons.com"}, &http.Client{Timeout: 5 * time.Second})
+	for _, tc := range cases {
+		got, err := connector.parseTitleURL(tc.raw)
+		if err != nil {
+			t.Errorf("parseTitleURL(%s): %v", tc.raw, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("parseTitleURL(%s) = %+v, want %+v", tc.raw, got, tc.want)
+		}
+	}
+	if got := (titleRef{no: 8196, canvas: true}).itemID(); got != "canvas-8196" {
+		t.Errorf("Canvas item id = %q", got)
+	}
+	if got := connector.canonicalEpisodeListURL(titleRef{no: 8196, canvas: true}); got != "https://www.webtoons.com/challenge/episodeList?titleNo=8196" {
+		t.Errorf("Canvas episode list URL = %q", got)
 	}
 }
 

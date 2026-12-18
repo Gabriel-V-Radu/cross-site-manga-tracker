@@ -41,6 +41,12 @@ const (
 	// behindTolerance is how far behind the tracker's chapter a site may be
 	// and still count as in step: sites pick a chapter up hours apart.
 	behindTolerance = 1.0
+
+	// selfPublishedScore is the most a self-published candidate (a WEBTOON
+	// Canvas title) scores. Anyone can post there under any title, and
+	// re-uploads of other sites' series carry theirs exactly, so an exact
+	// title is still offered for review but kept out of the bulk accept.
+	selfPublishedScore = 0.9
 )
 
 // shutdownGrace is how long Close waits for a running scan to notice the
@@ -530,6 +536,9 @@ func (s *Scanner) findCandidates(ctx context.Context, connector connectors.Conne
 			}
 
 			score := ScoreCandidate(result.Title, wanted)
+			if result.SelfPublished {
+				score = min(score, selfPublishedScore)
+			}
 			if score < minKeepScore {
 				continue
 			}

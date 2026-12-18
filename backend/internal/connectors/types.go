@@ -33,6 +33,11 @@ type MangaResult struct {
 	// search row is a slimmer record on most sites and the poller is what
 	// stores it.
 	Metadata *SeriesMetadata `json:"metadata,omitempty"`
+	// SelfPublished marks a series from a site's open self-publishing section
+	// (WEBTOON's Canvas), where anyone can post under any title: re-uploads of
+	// other sites' series go up under their exact names, so a title match
+	// there is no evidence on its own that it is the series.
+	SelfPublished bool `json:"selfPublished,omitempty"`
 }
 
 type Connector interface {

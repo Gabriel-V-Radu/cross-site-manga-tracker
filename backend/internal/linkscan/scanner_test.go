@@ -534,3 +534,48 @@ func TestScanSurvivesAggregatorFailure(t *testing.T) {
 		t.Fatalf("fuzzy fallback failed: %+v", suggestions)
 	}
 }
+
+// TestScanKeepsSelfPublishedExactMatchesOutOfTheBulkAccept pins WEBTOON's
+// Canvas hits: anyone can post there, and re-uploads of other sites' series
+// carry their exact titles, so a lone exact Canvas title is still offered but
+// scores below exact and ranks behind an exact title from the site's own
+// catalogue.
+func TestScanKeepsSelfPublishedExactMatchesOutOfTheBulkAccept(t *testing.T) {
+	connector := &stubConnector{
+		key: "webtoons",
+		searchResults: map[string][]connectors.MangaResult{
+			"Nano Machine": {{
+				SourceKey: "webtoons", SourceItemID: "canvas-900001", Title: "Nano Machine",
+				URL: "https://www.webtoons.com/en/canvas/nano-machine/list?title_no=900001", SelfPublished: true,
+			}},
+			"Tower of God": {
+				{
+					SourceKey: "webtoons", SourceItemID: "canvas-726081", Title: "Tower of God",
+					URL: "https://www.webtoons.com/en/canvas/tower-of-god/list?title_no=726081", SelfPublished: true,
+				},
+				{
+					SourceKey: "webtoons", SourceItemID: "95", Title: "Tower of God",
+					URL: "https://www.webtoons.com/en/fantasy/tower-of-god/list?title_no=95",
+				},
+			},
+		},
+	}
+	store := newStubStore(
+		repository.LinkScanTarget{TrackerID: 1, Title: "Nano Machine"},
+		repository.LinkScanTarget{TrackerID: 2, Title: "Tower of God"},
+	)
+
+	runScan(t, store, connector, nil)
+
+	lone := store.stored[1]
+	if len(lone) != 1 || lone[0].Score != selfPublishedScore {
+		t.Fatalf("lone Canvas hit = %+v, want one suggestion scored %v", lone, selfPublishedScore)
+	}
+	both := store.stored[2]
+	if len(both) != 2 || both[0].CandidateItemID == nil || *both[0].CandidateItemID != "95" || both[0].Score != 1.0 {
+		t.Fatalf("suggestions = %+v, want the Original first and exact", both)
+	}
+	if both[1].Score != selfPublishedScore {
+		t.Fatalf("Canvas hit scored %v, want %v", both[1].Score, selfPublishedScore)
+	}
+}

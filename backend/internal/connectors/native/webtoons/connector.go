@@ -17,12 +17,20 @@ import (
 
 const (
 	canonicalBaseURL = "https://www.webtoons.com"
-	// imageCDNURL is where the search API's thumbnail paths resolve: that
-	// payload spells them relative to Naver's image host, not to the site.
-	imageCDNURL = "https://swebtoon-phinf.pstatic.net"
-	// searchLocale scopes the immediate-search endpoint to the English site,
-	// which is the only catalogue whose episode numbers this app tracks.
+	// searchLocale scopes the search page to the English site, which is the
+	// only catalogue whose episode numbers this app tracks.
 	searchLocale = "en"
+	// The search page's thumbnails sit on refererBoundImageHost, which refuses
+	// a request that does not come from the site (403 without its Referer,
+	// checked 2026-12-18), so a hotlinked cover would never load.
+	// openImageHost serves the same paths to anyone, and it is the host the
+	// episode-list page's og:image already names.
+	refererBoundImageHost = "webtoon-phinf.pstatic.net"
+	openImageHost         = "swebtoon-phinf.pstatic.net"
+	// canvasItemPrefix sets a Canvas title's source item id apart from an
+	// Original's: the two catalogues number their titles separately (see
+	// titleRef).
+	canvasItemPrefix = "canvas-"
 	// maxEpisodePageSteps bounds how many pages a chapter-link lookup steps
 	// away from its estimated episode-list page; each step is one more paced
 	// request, and a gap wider than this is rare enough to give up on.
@@ -79,6 +87,15 @@ var (
 	// titles with app-only Fast Pass episodes show it too, so on its own it
 	// says nothing about the newest row.
 	appOnlyNoticePattern = regexp.MustCompile(`(?i)class=["'][^"']*\bdetail_install_app\b`)
+
+	// The search page lists each hit as a card: a link carrying the series'
+	// page, its thumbnail and its title (verified live 2026-12-18). The
+	// opening tag's attributes are captured whole, since Originals and Canvas
+	// cards spell them in different orders.
+	searchCardPattern = regexp.MustCompile(`(?is)<a\s([^>]*\b_card_item\b[^>]*)>(.*?)</a>`)
+	cardHrefPattern   = regexp.MustCompile(`(?is)\bhref=["']([^"']+)["']`)
+	cardTitlePattern  = regexp.MustCompile(`(?is)<strong[^>]*class=["'][^"']*\btitle\b[^"']*["'][^>]*>(.*?)</strong>`)
+	cardImagePattern  = regexp.MustCompile(`(?is)<img\s[^>]*\bsrc=["']([^"']+)["']`)
 )
 
 // genreCodeLabels spells out the representGenre codes whose label is not the
@@ -87,28 +104,43 @@ var genreCodeLabels = map[string]string{
 	"SF": "Sci-fi",
 }
 
-// Connector reads webtoons.com through its immediate-search API and its
-// episode-list pages. The embedded Site supplies Key, Name, Kind, the SiteInfo
-// methods and the URL helpers; baseURL is where requests go (the live site, or
-// a test server).
+// Connector reads webtoons.com through its search page and its episode-list
+// pages, for Originals and Canvas titles alike. The embedded Site supplies
+// Key, Name, Kind, the SiteInfo methods and the URL helpers; baseURL is where
+// requests go (the live site, or a test server).
 type Connector struct {
 	connectors.Site
 	baseURL    string
 	httpClient *http.Client
 }
 
-type immediateSearchResponse struct {
-	Result struct {
-		SearchedList []struct {
-			TitleNo         int      `json:"titleNo"`
-			Title           string   `json:"title"`
-			ThumbnailMobile string   `json:"thumbnailMobile"`
-			AuthorNameList  []string `json:"authorNameList"`
-			RepresentGenre  string   `json:"representGenre"`
-			SearchMode      string   `json:"searchMode"`
-		} `json:"searchedList"`
-	} `json:"result"`
-	Success bool `json:"success"`
+// titleRef names one series. WEBTOON numbers its Originals and its Canvas
+// (self-published) titles separately, and the two ranges overlap: title 8196
+// is an Original and also an unrelated Canvas series (checked live
+// 2026-12-18). The number alone therefore does not say which page to read: an
+// Original's list is /episodeList, a Canvas title's /challenge/episodeList,
+// and each answers 404 for the other's titles.
+type titleRef struct {
+	no     int
+	canvas bool
+}
+
+// itemID is the ref as a source item id: the bare number for an Original, as
+// it always was, and the number behind canvasItemPrefix for a Canvas title, so
+// the two never share an id.
+func (ref titleRef) itemID() string {
+	if ref.canvas {
+		return canvasItemPrefix + strconv.Itoa(ref.no)
+	}
+	return strconv.Itoa(ref.no)
+}
+
+// searchCard is one hit as the search page lists it.
+type searchCard struct {
+	ref   titleRef
+	url   string
+	title string
+	cover string
 }
 
 type episodeEntry struct {
@@ -145,62 +177,68 @@ func NewConnectorWithOptions(baseURL string, allowedHost []string, client *http.
 }
 
 func (c *Connector) HealthCheck(ctx context.Context) error {
-	_, err := c.searchImmediate(ctx, "webtoon")
+	cards, err := c.searchTitles(ctx, "webtoon")
 	if err != nil {
 		return err
+	}
+	// The page answers 200 whatever its markup, so a search that reads no card
+	// at all is the sign the cards changed shape and every search would come
+	// back empty without an error.
+	if len(cards) == 0 {
+		return fmt.Errorf("webtoons search page listed no titles")
 	}
 	return nil
 }
 
 func (c *Connector) ResolveByURL(ctx context.Context, rawURL string) (*connectors.MangaResult, error) {
-	titleNo, err := c.parseTitleURL(rawURL)
+	ref, err := c.parseTitleURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	return c.resolveByTitleNo(ctx, titleNo)
+	return c.resolveByRef(ctx, ref)
 }
 
+// SearchByTitle reads the site's own search page, which lists the matching
+// Originals and then the matching Canvas titles. The search API the site's
+// search box suggests from (/search/immediate) covers Originals only, so a
+// Canvas series could not be found at all through it.
 func (c *Connector) SearchByTitle(ctx context.Context, title string, limit int) ([]connectors.MangaResult, error) {
 	query, err := connectors.PrepareSearch(title, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	payload, err := c.searchImmediate(ctx, query.Raw)
+	cards, err := c.searchTitles(ctx, query.Raw)
 	if err != nil {
 		return nil, err
 	}
 
-	seen := make(map[int]struct{}, len(payload.Result.SearchedList))
-	results := make([]connectors.MangaResult, 0, min(query.Limit, len(payload.Result.SearchedList)))
-	for _, item := range payload.Result.SearchedList {
-		if !strings.EqualFold(strings.TrimSpace(item.SearchMode), "TITLE") {
+	seen := make(map[titleRef]struct{}, len(cards))
+	results := make([]connectors.MangaResult, 0, min(query.Limit, len(cards)))
+	for _, card := range cards {
+		// The page also lists titles it matched by author name.
+		if !query.Matches(card.title) {
 			continue
 		}
-		if !query.Matches(item.Title) {
-			continue
-		}
-		if item.TitleNo <= 0 {
-			continue
-		}
-		if _, ok := seen[item.TitleNo]; ok {
+		if _, ok := seen[card.ref]; ok {
 			continue
 		}
 
 		result := connectors.MangaResult{
 			SourceKey:     c.Key(),
-			SourceItemID:  strconv.Itoa(item.TitleNo),
-			Title:         strings.TrimSpace(item.Title),
-			URL:           c.canonicalEpisodeListURL(item.TitleNo),
-			CoverImageURL: absoluteImageURL(item.ThumbnailMobile),
+			SourceItemID:  card.ref.itemID(),
+			Title:         card.title,
+			URL:           card.url,
+			CoverImageURL: card.cover,
+			SelfPublished: card.ref.canvas,
 		}
 
 		// Enrich with latest episode/date to improve tracker auto-fill
-		// reliability. The search payload carries neither, so each hit costs a
+		// reliability. The search page carries neither, so each hit costs a
 		// series page; the timeout bounds one slow page instead of letting it
 		// hold up the whole result set.
 		resolveCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		resolved, resolveErr := c.resolveByTitleNo(resolveCtx, item.TitleNo)
+		resolved, resolveErr := c.resolveByRef(resolveCtx, card.ref)
 		cancel()
 		if resolveErr == nil && resolved != nil {
 			if strings.TrimSpace(resolved.Title) != "" {
@@ -219,7 +257,7 @@ func (c *Connector) SearchByTitle(ctx context.Context, title string, limit int) 
 		}
 
 		results = append(results, result)
-		seen[item.TitleNo] = struct{}{}
+		seen[card.ref] = struct{}{}
 
 		if len(results) >= query.Limit {
 			break
@@ -235,12 +273,12 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 		return "", err
 	}
 
-	titleNo, err := c.parseTitleURL(rawURL)
+	ref, err := c.parseTitleURL(rawURL)
 	if err != nil {
 		return "", err
 	}
 
-	pageOneBody, pageOneURL, err := c.fetchPage(ctx, c.episodeListURL(titleNo, 1))
+	pageOneBody, pageOneURL, err := c.fetchPage(ctx, c.episodeListURL(ref, 1))
 	if err != nil {
 		return "", err
 	}
@@ -270,7 +308,7 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 	// landed on and steps toward it, a couple of pages at most.
 	page := ((latestEpisode - episodeNo) / 10) + 1
 	for step := 0; step <= maxEpisodePageSteps && page > 1; step++ {
-		pageEntries, fetchErr := c.fetchEpisodeListEntries(ctx, c.listPageURL(pageOneURL, titleNo, page))
+		pageEntries, fetchErr := c.fetchEpisodeListEntries(ctx, c.listPageURL(pageOneURL, ref, page))
 		if fetchErr != nil {
 			// A page that could not be read says nothing about whether the
 			// site carries the episode, so it is not reported as not carried.
@@ -296,41 +334,56 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 	return "", fmt.Errorf("episode %d not found: %w", episodeNo, connectors.ErrChapterNotFound)
 }
 
-// parseTitleURL checks the URL is this site's and reads the title number out
-// of its query string.
-func (c *Connector) parseTitleURL(rawURL string) (int, error) {
+// parseTitleURL checks the URL is this site's and reads which title it names.
+func (c *Connector) parseTitleURL(rawURL string) (titleRef, error) {
 	parsedURL, err := c.ParseOwnedURL(rawURL)
 	if err != nil {
-		return 0, err
+		return titleRef{}, err
 	}
-	return extractTitleNo(parsedURL)
+	return extractTitleRef(parsedURL)
 }
 
-func (c *Connector) searchImmediate(ctx context.Context, query string) (*immediateSearchResponse, error) {
-	endpoint := c.baseURL + "/" + searchLocale + "/search/immediate?keyword=" + url.QueryEscape(strings.TrimSpace(query))
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+// searchTitles reads the search page's cards, in the page's order: Originals
+// first, then Canvas. A page with no card is a search that matched nothing.
+func (c *Connector) searchTitles(ctx context.Context, query string) ([]searchCard, error) {
+	endpoint := c.baseURL + "/" + searchLocale + "/search?keyword=" + url.QueryEscape(strings.TrimSpace(query))
+	body, _, err := c.fetchPage(ctx, endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("create search request: %w", err)
-	}
-	// Only the Accept the site's own search XHR sends is set here; the browser
-	// User-Agent and Accept-Language this endpoint also expects come from the
-	// shared fetch helper.
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-
-	var payload immediateSearchResponse
-	if err := connectors.DoJSON(c.httpClient, req, &payload, 0); err != nil {
 		return nil, fmt.Errorf("search webtoons titles: %w", err)
 	}
-	if !payload.Success {
-		return nil, fmt.Errorf("webtoons search was not successful")
-	}
-
-	return &payload, nil
+	return c.extractSearchCards(body), nil
 }
 
-func (c *Connector) resolveByTitleNo(ctx context.Context, titleNo int) (*connectors.MangaResult, error) {
-	body, finalURL, err := c.fetchPage(ctx, c.episodeListURL(titleNo, 1))
+// extractSearchCards reads every card that links to a title on this site. A
+// card whose link names no title, or that has no title text, is skipped.
+func (c *Connector) extractSearchCards(body string) []searchCard {
+	var cards []searchCard
+	for _, match := range searchCardPattern.FindAllStringSubmatch(body, -1) {
+		href := c.AbsoluteURL(html.UnescapeString(connectors.FirstSubmatch(cardHrefPattern, match[1])))
+		parsed, err := c.ParseOwnedURL(href)
+		if err != nil {
+			continue
+		}
+		ref, err := extractTitleRef(parsed)
+		if err != nil {
+			continue
+		}
+		title := connectors.CleanText(connectors.FirstSubmatch(cardTitlePattern, match[2]))
+		if title == "" {
+			continue
+		}
+		cards = append(cards, searchCard{
+			ref:   ref,
+			url:   href,
+			title: title,
+			cover: openImageURL(c.AbsoluteURL(html.UnescapeString(connectors.FirstSubmatch(cardImagePattern, match[2])))),
+		})
+	}
+	return cards
+}
+
+func (c *Connector) resolveByRef(ctx context.Context, ref titleRef) (*connectors.MangaResult, error) {
+	body, finalURL, err := c.fetchPage(ctx, c.episodeListURL(ref, 1))
 	if err != nil {
 		return nil, err
 	}
@@ -338,28 +391,28 @@ func (c *Connector) resolveByTitleNo(ctx context.Context, titleNo int) (*connect
 	// The page states its own canonical URL (the localized, slugged one a
 	// reader recognizes), so it wins over the URL the request happened to end
 	// on, which in turn beats the bare episodeList form. Either is kept only
-	// while it still names this title: the poller stores the resolved URL over
-	// the tracker's, and one that lost its title_no (a redirect to the home
-	// page) would fail every later poll and chapter-link lookup, with nothing
-	// left to put the right one back.
-	canonicalURL := c.titleURLOrEmpty(html.UnescapeString(connectors.FirstSubmatch(canonicalPattern, body)), titleNo)
+	// while it still names this title in the same catalogue: the poller stores
+	// the resolved URL over the tracker's, and one that lost its title_no (a
+	// redirect to the home page) would fail every later poll and chapter-link
+	// lookup, with nothing left to put the right one back.
+	canonicalURL := c.titleURLOrEmpty(html.UnescapeString(connectors.FirstSubmatch(canonicalPattern, body)), ref)
 	if canonicalURL == "" {
-		canonicalURL = c.titleURLOrEmpty(finalURL, titleNo)
+		canonicalURL = c.titleURLOrEmpty(finalURL, ref)
 	}
 	if canonicalURL == "" {
-		canonicalURL = c.canonicalEpisodeListURL(titleNo)
+		canonicalURL = c.canonicalEpisodeListURL(ref)
 	}
 
 	// metaTitlePattern (like metaImagePattern) reads the value from double
 	// quotes only, so a raw apostrophe does not end the title: search puts
-	// this title over the search API's, and a value class that also stopped
+	// this title over the search page's, and a value class that also stopped
 	// at ' cut it off there.
 	title := strings.TrimSpace(html.UnescapeString(connectors.FirstSubmatch(metaTitlePattern, body)))
 	if title == "" {
 		title = strings.TrimSpace(html.UnescapeString(connectors.CleanText(connectors.FirstSubmatch(titleHeadingPattern, body))))
 	}
 	if title == "" {
-		title = "WEBTOON " + strconv.Itoa(titleNo)
+		title = "WEBTOON " + strconv.Itoa(ref.no)
 	}
 
 	coverImageURL := c.AbsoluteURL(strings.TrimSpace(html.UnescapeString(connectors.FirstSubmatch(metaImagePattern, body))))
@@ -375,9 +428,9 @@ func (c *Connector) resolveByTitleNo(ctx context.Context, titleNo int) (*connect
 	// answers 200, and a markup change does the same to every title. Taken as
 	// a success it would stamp the tracker as checked with no log line and no
 	// turn for its other sources. Search does not need the result: it already
-	// holds the title, link and cover from the search API.
+	// holds the title, link and cover from the search page.
 	if latestChapter == nil {
-		return nil, fmt.Errorf("webtoons title %d: %w", titleNo, connectors.ErrNoChaptersListed)
+		return nil, fmt.Errorf("webtoons title %s: %w", ref.itemID(), connectors.ErrNoChaptersListed)
 	}
 	// A finished series the site now sells in its app lists only its free
 	// opening episodes, so the newest row is episode 9 of a 280-episode run.
@@ -393,16 +446,16 @@ func (c *Connector) resolveByTitleNo(ctx context.Context, titleNo int) (*connect
 		latestChapter, latestUpdatedAt = nil, nil
 	}
 
-	sourceItemID := strconv.Itoa(titleNo)
 	return &connectors.MangaResult{
 		SourceKey:     c.Key(),
-		SourceItemID:  sourceItemID,
+		SourceItemID:  ref.itemID(),
 		Title:         title,
 		URL:           canonicalURL,
 		CoverImageURL: coverImageURL,
 		LatestChapter: latestChapter,
 		LastUpdatedAt: latestUpdatedAt,
 		Metadata:      pageMetadata(body),
+		SelfPublished: ref.canvas,
 	}, nil
 }
 
@@ -511,8 +564,8 @@ func genreLabelFromCode(code string) string {
 }
 
 // titleURLOrEmpty returns raw, trimmed, when it is a URL on this site that
-// names titleNo, and "" otherwise.
-func (c *Connector) titleURLOrEmpty(raw string, titleNo int) string {
+// names ref, and "" otherwise.
+func (c *Connector) titleURLOrEmpty(raw string, ref titleRef) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -521,7 +574,7 @@ func (c *Connector) titleURLOrEmpty(raw string, titleNo int) string {
 	if err != nil {
 		return ""
 	}
-	if named, err := extractTitleNo(parsed); err != nil || named != titleNo {
+	if named, err := extractTitleRef(parsed); err != nil || named != ref {
 		return ""
 	}
 	return trimmed
@@ -542,17 +595,17 @@ func (c *Connector) fetchEpisodeListEntries(ctx context.Context, endpoint string
 // came back as page one and an episode past it read as not carried. Only an
 // address on the host asked, or one the site claims, that still names the
 // title is built on; anything else falls back to the bare form.
-func (c *Connector) listPageURL(pageOneURL string, titleNo int, page int) string {
+func (c *Connector) listPageURL(pageOneURL string, ref titleRef, page int) string {
 	landed, err := url.Parse(strings.TrimSpace(pageOneURL))
 	if err != nil || landed.Host == "" {
-		return c.episodeListURL(titleNo, page)
+		return c.episodeListURL(ref, page)
 	}
 	requested, err := url.Parse(c.baseURL)
 	if err != nil || (!strings.EqualFold(landed.Host, requested.Host) && !c.AllowsHost(landed.Hostname())) {
-		return c.episodeListURL(titleNo, page)
+		return c.episodeListURL(ref, page)
 	}
-	if named, err := extractTitleNo(landed); err != nil || named != titleNo {
-		return c.episodeListURL(titleNo, page)
+	if named, err := extractTitleRef(landed); err != nil || named != ref {
+		return c.episodeListURL(ref, page)
 	}
 
 	paged := *landed
@@ -564,24 +617,28 @@ func (c *Connector) listPageURL(pageOneURL string, titleNo int, page int) string
 }
 
 // episodeListPath is the series page this connector asks for and, when a page
-// carries no canonical link of its own, hands back.
-func episodeListPath(titleNo int, page int) string {
+// carries no canonical link of its own, hands back. Canvas keeps its old name,
+// "challenge", in this endpoint's path.
+func episodeListPath(ref titleRef, page int) string {
 	values := url.Values{}
-	values.Set("titleNo", strconv.Itoa(titleNo))
+	values.Set("titleNo", strconv.Itoa(ref.no))
 	if page > 1 {
 		values.Set("page", strconv.Itoa(page))
+	}
+	if ref.canvas {
+		return "/challenge/episodeList?" + values.Encode()
 	}
 	return "/episodeList?" + values.Encode()
 }
 
-func (c *Connector) episodeListURL(titleNo int, page int) string {
-	return c.baseURL + episodeListPath(titleNo, page)
+func (c *Connector) episodeListURL(ref titleRef, page int) string {
+	return c.baseURL + episodeListPath(ref, page)
 }
 
 // canonicalEpisodeListURL is the stored form of a series page: only page one,
 // because a stored link is where the reader lands, not where a scrape paged to.
-func (c *Connector) canonicalEpisodeListURL(titleNo int) string {
-	return c.HomeURL() + episodeListPath(titleNo, 1)
+func (c *Connector) canonicalEpisodeListURL(ref titleRef) string {
+	return c.HomeURL() + episodeListPath(ref, 1)
 }
 
 // fetchPage returns the page body together with the URL the request finished
@@ -602,10 +659,44 @@ func (c *Connector) fetchPage(ctx context.Context, endpoint string) (string, str
 	return string(body), finalURL, nil
 }
 
-// absoluteImageURL resolves a search thumbnail, which the API spells relative
-// to the image CDN rather than to the site.
-func absoluteImageURL(raw string) string {
-	return connectors.AbsoluteURL(imageCDNURL, raw)
+// openImageURL moves a thumbnail from the image host that wants the site's
+// Referer onto the one that serves the same path to anyone (see
+// refererBoundImageHost). Any other URL passes through.
+func openImageURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Hostname(), refererBoundImageHost) {
+		return strings.TrimSpace(raw)
+	}
+	parsed.Host = openImageHost
+	return parsed.String()
+}
+
+// extractTitleRef reads which title a page URL names: its number, and whether
+// the page is in the Canvas section.
+func extractTitleRef(parsedURL *url.URL) (titleRef, error) {
+	titleNo, err := extractTitleNo(parsedURL)
+	if err != nil {
+		return titleRef{}, err
+	}
+	return titleRef{no: titleNo, canvas: isCanvasPath(parsedURL)}, nil
+}
+
+// isCanvasPath reports whether a page is in the Canvas section: its first path
+// segment, or its second behind a language code, is "canvas" (today's pages,
+// /en/canvas/{slug}/list) or "challenge" (Canvas's old name, still the
+// episode-list endpoint's, /challenge/episodeList, and older links',
+// /en/challenge/{slug}/list). An Original's slug sits third
+// (/en/{genre}/{slug}/list), so an Original whose slug is "canvas" does not
+// read as one.
+func isCanvasPath(parsedURL *url.URL) bool {
+	segments := connectors.PathSegments(parsedURL)
+	for index := 0; index < len(segments) && index < 2; index++ {
+		switch strings.ToLower(segments[index]) {
+		case "canvas", "challenge":
+			return true
+		}
+	}
+	return false
 }
 
 func extractTitleNo(parsedURL *url.URL) (int, error) {
