@@ -31,15 +31,19 @@ const (
 	// Original's: the two catalogues number their titles separately (see
 	// titleRef).
 	canvasItemPrefix = "canvas-"
-	// maxEpisodePageSteps bounds how many pages a chapter-link lookup steps
-	// away from its estimated episode-list page; each step is one more paced
-	// request, and a gap wider than this is rare enough to give up on.
-	maxEpisodePageSteps = 2
+	// mobileBaseURL is where the episodes API answers: the mobile site's, the
+	// list its pages load as they scroll. The www host answers 404 for it.
+	mobileBaseURL = "https://m.webtoons.com"
+	// episodesPageSize is how many episodes one episodes-API page asks for. The
+	// API took 1000 (Tower of God's 652 in one answer, checked 2026-12-18), so
+	// nearly every series is one request; a longer one follows the cursor, at
+	// most maxEpisodePages pages.
+	episodesPageSize = 1000
+	maxEpisodePages  = 20
 	// previewRegistrationLead is how much later than the newest listed episode
 	// a finished title's own last-registered stamp must fall for the list to
 	// count as a free preview (see freePreviewOnly). On every whole list
-	// checked live (2026-11-08) the two agreed within about a day — the row
-	// shows the site's display day, the stamp the UTC instant — while a
+	// checked live (2026-11-08) the two agreed within about a day, while a
 	// preview's rows are the series' opening episodes, years older than its
 	// finale. A week sits far from both.
 	previewRegistrationLead = 7 * 24 * time.Hour
@@ -62,9 +66,6 @@ var (
 	metaTitlePattern    = regexp.MustCompile(`(?is)<meta\s+[^>]*property=["']og:title["'][^>]*content="([^"]+)"`)
 	metaImagePattern    = regexp.MustCompile(`(?is)<meta\s+[^>]*property=["']og:image["'][^>]*content="([^"]+)"`)
 	titleHeadingPattern = regexp.MustCompile(`(?is)<h1[^>]*class=["'][^"']*subj[^"']*["'][^>]*>(.*?)</h1>`)
-	episodeItemPattern  = regexp.MustCompile(`(?is)<li[^>]*class=["'][^"']*_episodeItem[^"']*["'][^>]*data-episode-no=["'](\d+)["'][^>]*>(.*?)</li>`)
-	episodeHrefPattern  = regexp.MustCompile(`(?is)href=["']([^"']*episode_no=\d+[^"']*)["']`)
-	episodeDatePattern  = regexp.MustCompile(`(?is)<span[^>]*class=["'][^"']*date[^"']*["'][^>]*>([^<]+)</span>`)
 
 	// The series metadata the episode-list page carries (verified live
 	// 2026-11-08). Like the title, the meta values are read from double quotes
@@ -79,8 +80,8 @@ var (
 	// lastEpisodeRegisteredPattern reads when the title's newest episode went
 	// up, in epoch milliseconds. The desktop page carries it only as the share
 	// script's fbRefresh value; the mobile page names the same number
-	// lastEpisodeRegisterYmdt, and on every whole list checked live
-	// (2026-11-08) it matched the newest row's release.
+	// lastEpisodeRegisterEpochMillis, and on every whole list checked live
+	// (2026-11-08, 2026-12-18) it matched the newest episode's release.
 	lastEpisodeRegisteredPattern = regexp.MustCompile(`\bfbRefresh\s*:\s*["']?(\d{12,13})["']?`)
 	// appOnlyNoticePattern finds the "Read more episodes on the app!" box the
 	// page shows above a list the website does not carry in full. Ongoing
@@ -104,13 +105,15 @@ var genreCodeLabels = map[string]string{
 	"SF": "Sci-fi",
 }
 
-// Connector reads webtoons.com through its search page and its episode-list
-// pages, for Originals and Canvas titles alike. The embedded Site supplies
-// Key, Name, Kind, the SiteInfo methods and the URL helpers; baseURL is where
-// requests go (the live site, or a test server).
+// Connector reads webtoons.com through its search page, its series pages and
+// the mobile site's episodes API, for Originals and Canvas titles alike. The
+// embedded Site supplies Key, Name, Kind, the SiteInfo methods and the URL
+// helpers; baseURL and mobileURL are where requests go (the live sites, or a
+// test server standing in for both).
 type Connector struct {
 	connectors.Site
 	baseURL    string
+	mobileURL  string
 	httpClient *http.Client
 }
 
@@ -118,8 +121,9 @@ type Connector struct {
 // (self-published) titles separately, and the two ranges overlap: title 8196
 // is an Original and also an unrelated Canvas series (checked live
 // 2026-12-18). The number alone therefore does not say which page to read: an
-// Original's list is /episodeList, a Canvas title's /challenge/episodeList,
-// and each answers 404 for the other's titles.
+// Original's list is /episodeList and its episodes /api/v1/webtoon/{n}, a
+// Canvas title's /challenge/episodeList and /api/v1/canvas/{n}, and each
+// answers 404 for the other's titles.
 type titleRef struct {
 	no     int
 	canvas bool
@@ -143,24 +147,46 @@ type searchCard struct {
 	cover string
 }
 
+// episodeEntry is one published episode. Number is the episode's place in the
+// series' list, counted from 1: the "#N" the site shows on the list and in the
+// viewer, and the number this connector reports. It is not the episode_no in
+// the episode's URL, which counts every episode ever posted: once one is
+// taken down the two part, and the site shows #652 for Tower of God's
+// episode_no 653 and #25 for a Canvas series' 26 (checked 2026-12-18).
 type episodeEntry struct {
-	Number  int
-	URL     string
-	DateRaw string
+	Number     int
+	URL        string
+	ReleasedAt *time.Time
+}
+
+// episodesResponse is one page of the episodes API, oldest episode first.
+// nextCursor is the episodeNo to continue after, 0 on the last page.
+type episodesResponse struct {
+	Success bool `json:"success"`
+	Result  struct {
+		EpisodeList []struct {
+			EpisodeNo          int    `json:"episodeNo"`
+			ViewerLink         string `json:"viewerLink"`
+			ExposureDateMillis int64  `json:"exposureDateMillis"`
+		} `json:"episodeList"`
+		NextCursor int `json:"nextCursor"`
+	} `json:"result"`
 }
 
 func NewConnector() *Connector {
 	return &Connector{
 		Site:       site,
 		baseURL:    canonicalBaseURL,
+		mobileURL:  mobileBaseURL,
 		httpClient: connectors.NewThrottledClient(),
 	}
 }
 
 // NewConnectorWithOptions points the connector at another base URL (a test
-// server), optionally claiming other hosts. A nil client gets the shared
-// throttled one, so no caller can construct an unpaced connector by accident;
-// tests that want to stay unpaced pass their own.
+// server, which then answers the episodes API too), optionally claiming other
+// hosts. A nil client gets the shared throttled one, so no caller can
+// construct an unpaced connector by accident; tests that want to stay unpaced
+// pass their own.
 func NewConnectorWithOptions(baseURL string, allowedHost []string, client *http.Client) *Connector {
 	if client == nil {
 		client = connectors.NewThrottledClient()
@@ -169,9 +195,11 @@ func NewConnectorWithOptions(baseURL string, allowedHost []string, client *http.
 	if len(allowedHost) > 0 {
 		identity.SiteHosts = allowedHost
 	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	return &Connector{
 		Site:       identity,
-		baseURL:    strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURL:    base,
+		mobileURL:  base,
 		httpClient: client,
 	}
 }
@@ -235,8 +263,8 @@ func (c *Connector) SearchByTitle(ctx context.Context, title string, limit int) 
 
 		// Enrich with latest episode/date to improve tracker auto-fill
 		// reliability. The search page carries neither, so each hit costs a
-		// series page; the timeout bounds one slow page instead of letting it
-		// hold up the whole result set.
+		// resolve (its series page and episode list); the timeout bounds one
+		// slow hit instead of letting it hold up the whole result set.
 		resolveCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		resolved, resolveErr := c.resolveByRef(resolveCtx, card.ref)
 		cancel()
@@ -278,60 +306,23 @@ func (c *Connector) ResolveChapterURL(ctx context.Context, rawURL string, chapte
 		return "", err
 	}
 
-	pageOneBody, pageOneURL, err := c.fetchPage(ctx, c.episodeListURL(ref, 1))
+	// A list that could not be read says nothing about whether the site
+	// carries the episode, so that failure is not reported as not carried.
+	entries, err := c.listEpisodes(ctx, ref)
 	if err != nil {
 		return "", err
 	}
-	pageOneEntries := c.extractEpisodeEntries(pageOneBody)
-	if len(pageOneEntries) == 0 {
-		return "", fmt.Errorf("webtoons episode list is empty")
-	}
 
-	if entry := findEpisodeEntry(pageOneEntries, episodeNo); entry != nil && strings.TrimSpace(entry.URL) != "" {
-		return strings.TrimSpace(entry.URL), nil
-	}
-
-	// Above the newest row is not carried, and that holds for a finished
-	// series showing only its free preview too (freePreviewOnly): the episodes
-	// the site sells in its app have no page on the website, and their viewer
-	// URLs answer 404, so a link built for one would open nothing.
-	latestEpisode := findLatestEpisodeNumber(pageOneEntries)
-	if episodeNo > latestEpisode {
+	// The list is the series' published episodes in order, so the episode
+	// shown as #N is its Nth entry. Past the newest is not carried, and that
+	// holds for a finished series showing only its free preview too
+	// (freePreviewOnly): the episodes the site sells in its app have no page
+	// on the website, and their viewer URLs answer 404, so a link built for one
+	// would open nothing.
+	if episodeNo > len(entries) || strings.TrimSpace(entries[episodeNo-1].URL) == "" {
 		return "", fmt.Errorf("episode %d not found: %w", episodeNo, connectors.ErrChapterNotFound)
 	}
-
-	// The page is estimated at ten rows a page with no gap in the numbering,
-	// but an episode the site took down (a hiatus notice, say) moves every
-	// older one up a row, onto an earlier page than the arithmetic says, and
-	// one fetch of the estimate answered "not carried" for an episode one page
-	// away. A miss therefore reads which side of the target the fetched page
-	// landed on and steps toward it, a couple of pages at most.
-	page := ((latestEpisode - episodeNo) / 10) + 1
-	for step := 0; step <= maxEpisodePageSteps && page > 1; step++ {
-		pageEntries, fetchErr := c.fetchEpisodeListEntries(ctx, c.listPageURL(pageOneURL, ref, page))
-		if fetchErr != nil {
-			// A page that could not be read says nothing about whether the
-			// site carries the episode, so it is not reported as not carried.
-			return "", fmt.Errorf("fetch episode list page %d: %w", page, fetchErr)
-		}
-		if entry := findEpisodeEntry(pageEntries, episodeNo); entry != nil && strings.TrimSpace(entry.URL) != "" {
-			return strings.TrimSpace(entry.URL), nil
-		}
-
-		lowest, highest, ok := episodeRange(pageEntries)
-		if !ok || (episodeNo >= lowest && episodeNo <= highest) {
-			// Past the last page, or inside this page's range and still
-			// missing: the site skipped that number.
-			break
-		}
-		if episodeNo > highest {
-			page--
-		} else {
-			page++
-		}
-	}
-
-	return "", fmt.Errorf("episode %d not found: %w", episodeNo, connectors.ErrChapterNotFound)
+	return entries[episodeNo-1].URL, nil
 }
 
 // parseTitleURL checks the URL is this site's and reads which title it names.
@@ -382,8 +373,12 @@ func (c *Connector) extractSearchCards(body string) []searchCard {
 	return cards
 }
 
+// resolveByRef reads the series page for everything but the episodes, and
+// the episodes API for those: the page lists ten episodes at a time and shows
+// no #N on a Canvas title's rows, while the API's list is the whole series in
+// order (see episodeEntry).
 func (c *Connector) resolveByRef(ctx context.Context, ref titleRef) (*connectors.MangaResult, error) {
-	body, finalURL, err := c.fetchPage(ctx, c.episodeListURL(ref, 1))
+	body, finalURL, err := c.fetchPage(ctx, c.episodeListURL(ref))
 	if err != nil {
 		return nil, err
 	}
@@ -417,18 +412,22 @@ func (c *Connector) resolveByRef(ctx context.Context, ref titleRef) (*connectors
 
 	coverImageURL := c.AbsoluteURL(strings.TrimSpace(html.UnescapeString(connectors.FirstSubmatch(metaImagePattern, body))))
 
-	// Episode numbers were validated in extractEpisodeEntries.
+	entries, err := c.listEpisodes(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
 	var latest connectors.LatestReading
-	for _, entry := range c.extractEpisodeEntries(body) {
-		latest.Add(float64(entry.Number), parseWebtoonsDate(entry.DateRaw))
+	for _, entry := range entries {
+		latest.Add(float64(entry.Number), entry.ReleasedAt)
 	}
 	latestChapter, latestUpdatedAt := latest.Result()
-	// An episode list with no episode row is not a series with nothing new: a
-	// pulled or region-locked title redirects to the site's home page, which
-	// answers 200, and a markup change does the same to every title. Taken as
-	// a success it would stamp the tracker as checked with no log line and no
-	// turn for its other sources. Search does not need the result: it already
-	// holds the title, link and cover from the search page.
+	// An empty episode list is not a series with nothing new: a pulled or
+	// region-locked title lists nothing (its page redirects to the site's home
+	// page, which answers 200), and a change to the list's shape does the same
+	// to every title. Taken as a success it would stamp the tracker as checked
+	// with no log line and no turn for its other sources. Search does not need
+	// the result: it already holds the title, link and cover from the search
+	// page.
 	if latestChapter == nil {
 		return nil, fmt.Errorf("webtoons title %s: %w", ref.itemID(), connectors.ErrNoChaptersListed)
 	}
@@ -464,10 +463,10 @@ func (c *Connector) resolveByRef(ctx context.Context, ref titleRef) (*connectors
 // Only a completed title qualifies: a running one keeps today's reading, its
 // newest free episode, even when the site sells the next few in its app. The
 // evidence is the page's own stamp of when its last episode went up, falling
-// well after the newest row; a page without the stamp, or with an undated
-// newest row, falls back to the app-only notice. Holding back the number of a
-// finished series costs little, since nothing new is coming, while reporting
-// the preview's newest episode walks a tracker backwards.
+// well after the newest listed episode; a page without the stamp, or an
+// undated newest episode, falls back to the app-only notice. Holding back the
+// number of a finished series costs little, since nothing new is coming,
+// while reporting the preview's newest episode walks a tracker backwards.
 func freePreviewOnly(body string, newestReleaseAt *time.Time) bool {
 	if seriesStatus(connectors.FirstSubmatch(dayInfoPattern, body)) != connectors.SeriesStatusCompleted {
 		return false
@@ -580,65 +579,87 @@ func (c *Connector) titleURLOrEmpty(raw string, ref titleRef) string {
 	return trimmed
 }
 
-func (c *Connector) fetchEpisodeListEntries(ctx context.Context, endpoint string) ([]episodeEntry, error) {
-	body, _, err := c.fetchPage(ctx, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	return c.extractEpisodeEntries(body), nil
-}
-
-// listPageURL is where page of the episode list is asked for: the address
-// page one finished on, with the page number set. The bare episodeList form
-// cannot be paged — the site redirects it to the slugged list and drops the
-// page number on the way (verified live 2026-11-08), so every later page
-// came back as page one and an episode past it read as not carried. Only an
-// address on the host asked, or one the site claims, that still names the
-// title is built on; anything else falls back to the bare form.
-func (c *Connector) listPageURL(pageOneURL string, ref titleRef, page int) string {
-	landed, err := url.Parse(strings.TrimSpace(pageOneURL))
-	if err != nil || landed.Host == "" {
-		return c.episodeListURL(ref, page)
-	}
-	requested, err := url.Parse(c.baseURL)
-	if err != nil || (!strings.EqualFold(landed.Host, requested.Host) && !c.AllowsHost(landed.Hostname())) {
-		return c.episodeListURL(ref, page)
-	}
-	if named, err := extractTitleRef(landed); err != nil || named != ref {
-		return c.episodeListURL(ref, page)
+// listEpisodes reads the series' published episodes from the episodes API,
+// oldest first, each numbered by its place in the list (see episodeEntry).
+// Nearly every series is one page; a longer one follows the cursor.
+func (c *Connector) listEpisodes(ctx context.Context, ref titleRef) ([]episodeEntry, error) {
+	catalogue := "webtoon"
+	if ref.canvas {
+		catalogue = "canvas"
 	}
 
-	paged := *landed
-	values := paged.Query()
-	values.Set("page", strconv.Itoa(page))
-	paged.RawQuery = values.Encode()
-	paged.Fragment = ""
-	return paged.String()
+	var entries []episodeEntry
+	cursor, lastEpisodeNo := 0, 0
+	for page := 0; page < maxEpisodePages; page++ {
+		values := url.Values{}
+		values.Set("pageSize", strconv.Itoa(episodesPageSize))
+		if cursor > 0 {
+			values.Set("cursor", strconv.Itoa(cursor))
+		}
+		endpoint := c.mobileURL + "/api/v1/" + catalogue + "/" + strconv.Itoa(ref.no) + "/episodes?" + values.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create episode list request: %w", err)
+		}
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+
+		var payload episodesResponse
+		if err := connectors.DoJSON(c.httpClient, req, &payload, 0); err != nil {
+			return nil, fmt.Errorf("list webtoons episodes: %w", err)
+		}
+		if !payload.Success {
+			return nil, fmt.Errorf("webtoons episode list for title %s was not successful", ref.itemID())
+		}
+
+		for _, episode := range payload.Result.EpisodeList {
+			// The list runs in episode_no order. An entry that does not come
+			// after the one before it (a page answered twice) is skipped, since
+			// counting it would shift every later episode's number.
+			if episode.EpisodeNo <= lastEpisodeNo {
+				continue
+			}
+			lastEpisodeNo = episode.EpisodeNo
+			entry := episodeEntry{
+				Number: len(entries) + 1,
+				URL:    c.AbsoluteURL(strings.TrimSpace(episode.ViewerLink)),
+			}
+			if episode.ExposureDateMillis > 0 {
+				released := time.UnixMilli(episode.ExposureDateMillis).UTC()
+				entry.ReleasedAt = &released
+			}
+			entries = append(entries, entry)
+		}
+
+		// The cursor names the episode to continue after, so one that does not
+		// move forward ends the list instead of asking for the same page again.
+		next := payload.Result.NextCursor
+		if next <= cursor || len(payload.Result.EpisodeList) == 0 {
+			return entries, nil
+		}
+		cursor = next
+	}
+	return nil, fmt.Errorf("webtoons title %s lists more than %d pages of episodes", ref.itemID(), maxEpisodePages)
 }
 
 // episodeListPath is the series page this connector asks for and, when a page
 // carries no canonical link of its own, hands back. Canvas keeps its old name,
 // "challenge", in this endpoint's path.
-func episodeListPath(ref titleRef, page int) string {
+func episodeListPath(ref titleRef) string {
 	values := url.Values{}
 	values.Set("titleNo", strconv.Itoa(ref.no))
-	if page > 1 {
-		values.Set("page", strconv.Itoa(page))
-	}
 	if ref.canvas {
 		return "/challenge/episodeList?" + values.Encode()
 	}
 	return "/episodeList?" + values.Encode()
 }
 
-func (c *Connector) episodeListURL(ref titleRef, page int) string {
-	return c.baseURL + episodeListPath(ref, page)
+func (c *Connector) episodeListURL(ref titleRef) string {
+	return c.baseURL + episodeListPath(ref)
 }
 
-// canonicalEpisodeListURL is the stored form of a series page: only page one,
-// because a stored link is where the reader lands, not where a scrape paged to.
+// canonicalEpisodeListURL is the stored form of a series page.
 func (c *Connector) canonicalEpisodeListURL(ref titleRef) string {
-	return c.HomeURL() + episodeListPath(ref, 1)
+	return c.HomeURL() + episodeListPath(ref)
 }
 
 // fetchPage returns the page body together with the URL the request finished
@@ -737,83 +758,4 @@ func parseEpisodeNumber(chapter float64) (int, error) {
 		return 0, fmt.Errorf("invalid chapter")
 	}
 	return episode, nil
-}
-
-func (c *Connector) extractEpisodeEntries(body string) []episodeEntry {
-	matches := episodeItemPattern.FindAllStringSubmatch(body, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-
-	entries := make([]episodeEntry, 0, len(matches))
-	for _, match := range matches {
-		if len(match) < 3 {
-			continue
-		}
-
-		// The episode number drives the tracker, so a row whose attribute is
-		// not a plausible episode (a year, an id) is dropped rather than
-		// inflating the latest-episode figure.
-		number, err := strconv.Atoi(strings.TrimSpace(match[1]))
-		if err != nil || !connectors.ValidChapter(float64(number)) {
-			continue
-		}
-
-		block := match[2]
-		href := strings.TrimSpace(html.UnescapeString(connectors.FirstSubmatch(episodeHrefPattern, block)))
-		dateRaw := strings.TrimSpace(html.UnescapeString(connectors.FirstSubmatch(episodeDatePattern, block)))
-
-		entry := episodeEntry{
-			Number:  number,
-			URL:     c.AbsoluteURL(href),
-			DateRaw: dateRaw,
-		}
-		entries = append(entries, entry)
-	}
-
-	return entries
-}
-
-func findEpisodeEntry(entries []episodeEntry, episodeNo int) *episodeEntry {
-	for index := range entries {
-		if entries[index].Number == episodeNo {
-			return &entries[index]
-		}
-	}
-	return nil
-}
-
-// episodeRange returns the lowest and highest episode number in entries; ok is
-// false when there are none.
-func episodeRange(entries []episodeEntry) (lowest int, highest int, ok bool) {
-	for index, entry := range entries {
-		if index == 0 || entry.Number < lowest {
-			lowest = entry.Number
-		}
-		if index == 0 || entry.Number > highest {
-			highest = entry.Number
-		}
-	}
-	return lowest, highest, len(entries) > 0
-}
-
-func findLatestEpisodeNumber(entries []episodeEntry) int {
-	latest := 0
-	for _, entry := range entries {
-		if entry.Number > latest {
-			latest = entry.Number
-		}
-	}
-	return latest
-}
-
-// parseWebtoonsDate reads an episode row's date. Only the English site's
-// formats are listed: a locale spelled otherwise leaves the release undated
-// rather than being guessed into the wrong day.
-func parseWebtoonsDate(raw string) *time.Time {
-	return connectors.ParseFirstTime(raw,
-		"Jan 2, 2006",
-		"January 2, 2006",
-		"2006-01-02",
-	)
 }

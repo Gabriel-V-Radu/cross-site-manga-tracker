@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,6 +73,54 @@ func webtoonsSearchPage(originals []string, canvas []string) string {
 </html>`, strings.Join(originals, "\n"), strings.Join(canvas, "\n"))
 }
 
+// webtoonsEpisode is one entry of the episodes API's list: its episode_no and
+// when it went up (zero for an entry the API leaves undated).
+type webtoonsEpisode struct {
+	no       int
+	released time.Time
+}
+
+// webtoonsRun is episodes 1 through last, without the ones taken down, a week
+// apart and the newest released at newest.
+func webtoonsRun(last int, newest time.Time, takenDown ...int) []webtoonsEpisode {
+	gone := make(map[int]bool, len(takenDown))
+	for _, no := range takenDown {
+		gone[no] = true
+	}
+	var episodes []webtoonsEpisode
+	for no := 1; no <= last; no++ {
+		if gone[no] {
+			continue
+		}
+		episodes = append(episodes, webtoonsEpisode{no: no, released: newest.AddDate(0, 0, -7*(last-no))})
+	}
+	return episodes
+}
+
+// webtoonsEpisodesJSON is an episodes API answer the way the live one spells
+// it (2026-12-18): oldest first, a viewer link relative to the site, and the
+// cursor to continue after (0 on the last page). path is the series' page
+// path without its leading slash ("en/romance/maybe-meant-to-be").
+func webtoonsEpisodesJSON(titleNo int, path string, nextCursor int, episodes []webtoonsEpisode) string {
+	items := make([]string, 0, len(episodes))
+	for _, episode := range episodes {
+		var millis int64
+		if !episode.released.IsZero() {
+			millis = episode.released.UnixMilli()
+		}
+		items = append(items, fmt.Sprintf(`{"episodeNo":%[1]d,"thumbnail":"/thumb_%[1]d.jpg","episodeTitle":"Episode %[1]d","viewerLink":"/%[2]s/episode-%[1]d/viewer?title_no=%[3]d\u0026episode_no=%[1]d","exposureDateMillis":%[4]d,"displayUp":false,"hasBgm":false}`,
+			episode.no, path, titleNo, millis))
+	}
+	return fmt.Sprintf(`{"result":{"episodeList":[%s],"nextCursor":%d},"success":true}`, strings.Join(items, ","), nextCursor)
+}
+
+// serveEpisodes answers the episodes API for one title with one page.
+func serveEpisodes(mux *http.ServeMux, catalogue string, titleNo int, path string, episodes []webtoonsEpisode) {
+	mux.HandleFunc(fmt.Sprintf("/api/v1/%s/%d/episodes", catalogue, titleNo), func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(webtoonsEpisodesJSON(titleNo, path, 0, episodes)))
+	})
+}
+
 func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
@@ -82,37 +131,10 @@ func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 		}, nil)))
 	})
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, r *http.Request) {
-		titleNo := r.URL.Query().Get("titleNo")
-		page := r.URL.Query().Get("page")
-		if titleNo != "4208" {
+		if r.URL.Query().Get("titleNo") != "4208" {
 			http.NotFound(w, r)
 			return
 		}
-
-		if page == "2" {
-			_, _ = w.Write([]byte(`
-<!DOCTYPE html>
-<html>
-<body>
-	<ul id="_listUl">
-		<li class="_episodeItem" data-episode-no="115">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-115/viewer?title_no=4208&episode_no=115"><span class="date">Dec 12, 2025</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="114">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-114/viewer?title_no=4208&episode_no=114"><span class="date">Dec 05, 2025</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="113">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-113/viewer?title_no=4208&episode_no=113"><span class="date">Nov 28, 2025</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="112">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-112/viewer?title_no=4208&episode_no=112"><span class="date">Nov 21, 2025</span></a>
-		</li>
-	</ul>
-</body>
-</html>`))
-			return
-		}
-
 		_, _ = w.Write([]byte(`
 <!DOCTYPE html>
 <html>
@@ -136,41 +158,6 @@ func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 		<p class="day_info"><span class="txt_ico_completed"></span>COMPLETED</p>
 		<p class="summary">Yuna&rsquo;s blind date turns out to be the boy she couldn&#39;t stand in high school&hellip; and he hasn't changed a bit.</p>
 	</div>
-	<ul id="_listUl">
-		<li class="_episodeItem" data-episode-no="125">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-125/viewer?title_no=4208&episode_no=125"><span class="date">Feb 18, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="124">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-124/viewer?title_no=4208&episode_no=124"><span class="date">Feb 11, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="123">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-123/viewer?title_no=4208&episode_no=123"><span class="date">Feb 04, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="122">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-122/viewer?title_no=4208&episode_no=122"><span class="date">Jan 28, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="121">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-121/viewer?title_no=4208&episode_no=121"><span class="date">Jan 21, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="120">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-120/viewer?title_no=4208&episode_no=120"><span class="date">Jan 14, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="119">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-119/viewer?title_no=4208&episode_no=119"><span class="date">Jan 07, 2026</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="118">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-118/viewer?title_no=4208&episode_no=118"><span class="date">Dec 31, 2025</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="117">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-117/viewer?title_no=4208&episode_no=117"><span class="date">Dec 24, 2025</span></a>
-		</li>
-		<li class="_episodeItem" data-episode-no="116">
-			<a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-116/viewer?title_no=4208&episode_no=116"><span class="date">Dec 17, 2025</span></a>
-		</li>
-	</ul>
-	<div class="paginate">
-		<a href="/en/romance/maybe-meant-to-be/list?title_no=4208&page=2"><span>2</span></a>
-	</div>
 	<ul class="lst_type1">
 		<li><p class="genre g_fantasy">Fantasy</p><p class="author">seokyeong / mangnanyong</p></li>
 	</ul>
@@ -188,6 +175,9 @@ func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 </body>
 </html>`))
 	})
+	// Episode 13 was taken down, so the 125 published episodes run to
+	// episode_no 126 and the site shows that newest one as #125.
+	serveEpisodes(mux, "webtoon", 4208, "en/romance/maybe-meant-to-be", webtoonsRun(126, time.Date(2026, 2, 18, 15, 0, 0, 0, time.UTC), 13))
 
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -250,8 +240,8 @@ func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 	if resolved.LatestChapter == nil || *resolved.LatestChapter != 125 {
 		t.Fatalf("expected latest chapter 125, got %v", resolved.LatestChapter)
 	}
-	if resolved.LastUpdatedAt == nil || resolved.LastUpdatedAt.Format("2006-01-02") != "2026-02-18" {
-		t.Fatalf("expected latest release date 2026-02-18, got %v", resolved.LastUpdatedAt)
+	if want := time.Date(2026, 2, 18, 15, 0, 0, 0, time.UTC); resolved.LastUpdatedAt == nil || !resolved.LastUpdatedAt.Equal(want) {
+		t.Fatalf("expected the newest episode's release %v, got %v", want, resolved.LastUpdatedAt)
 	}
 	metadata := resolved.Metadata
 	if metadata == nil {
@@ -275,22 +265,36 @@ func TestWebtoonsConnectorSearchResolveAndChapterURL(t *testing.T) {
 		t.Fatalf("expected description %q, got %q", wantDescription, metadata.Description)
 	}
 
-	chapterURL, err := connector.ResolveChapterURL(context.Background(), "https://www.webtoons.com/en/romance/maybe-meant-to-be/list?title_no=4208", 112)
-	if err != nil {
-		t.Fatalf("resolve chapter url failed: %v", err)
+	// Chapter links follow the site's #N: #12 is still episode_no 12, but
+	// from the taken-down 13 on, #N is episode_no N+1.
+	seriesURL := "https://www.webtoons.com/en/romance/maybe-meant-to-be/list?title_no=4208"
+	for chapter, want := range map[float64]string{
+		12:  "https://www.webtoons.com/en/romance/maybe-meant-to-be/episode-12/viewer?title_no=4208&episode_no=12",
+		13:  "https://www.webtoons.com/en/romance/maybe-meant-to-be/episode-14/viewer?title_no=4208&episode_no=14",
+		125: "https://www.webtoons.com/en/romance/maybe-meant-to-be/episode-126/viewer?title_no=4208&episode_no=126",
+	} {
+		chapterURL, err := connector.ResolveChapterURL(context.Background(), seriesURL, chapter)
+		if err != nil {
+			t.Fatalf("resolve chapter %v url failed: %v", chapter, err)
+		}
+		if chapterURL != want {
+			t.Fatalf("chapter %v: expected %s, got %s", chapter, want, chapterURL)
+		}
 	}
-	expectedChapterURL := "https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-112/viewer?title_no=4208&episode_no=112"
-	if chapterURL != expectedChapterURL {
-		t.Fatalf("expected chapter url %s, got %s", expectedChapterURL, chapterURL)
+	if _, err := connector.ResolveChapterURL(context.Background(), seriesURL, 126); !errors.Is(err, connectors.ErrChapterNotFound) {
+		t.Fatalf("expected #126 to be not carried, got %v", err)
+	}
+	if _, err := connector.ResolveChapterURL(context.Background(), seriesURL, 12.5); err == nil {
+		t.Fatal("expected a half chapter to be refused")
 	}
 }
 
 // TestWebtoonsEpisodeListWithoutEpisodesFailsResolveButNotSearch pins the
-// pulled-title case: the episode list lands on the home page (200, no episode
-// rows). The poll path must report a failed resolve rather than a successful
-// check, while search keeps the hit built from the search page's own card:
-// its title (entities unescaped), its link, and its thumbnail moved onto the
-// image host that serves without the site's Referer.
+// pulled-title case: the series page lands on the home page (200) and the
+// episode list is empty. The poll path must report a failed resolve rather
+// than a successful check, while search keeps the hit built from the search
+// page's own card: its title (entities unescaped), its link, and its thumbnail
+// moved onto the image host that serves without the site's Referer.
 func TestWebtoonsEpisodeListWithoutEpisodesFailsResolveButNotSearch(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
@@ -309,6 +313,7 @@ func TestWebtoonsEpisodeListWithoutEpisodesFailsResolveButNotSearch(t *testing.T
 <body><div class="home">Popular series</div></body>
 </html>`))
 	})
+	serveEpisodes(mux, "webtoon", 4208, "en/romance/maybe-meant-to-be", nil)
 
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -387,10 +392,9 @@ func TestWebtoonsResolveKeepsOnlyAURLNamingTheSameTitle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/episodeList", func(w http.ResponseWriter, _ *http.Request) {
-				fmt.Fprintf(w, `<html><head><link rel="canonical" href="%s" /><meta property="og:title" content="Maybe Meant to Be" /></head><body>
-<li class="_episodeItem" data-episode-no="125"><a href="https://www.webtoons.com/en/romance/maybe-meant-to-be/ep-125/viewer?title_no=4208&episode_no=125"><span class="date">Feb 18, 2026</span></a></li>
-</body></html>`, tc.canonical)
+				fmt.Fprintf(w, `<html><head><link rel="canonical" href="%s" /><meta property="og:title" content="Maybe Meant to Be" /></head><body></body></html>`, tc.canonical)
 			})
+			serveEpisodes(mux, "webtoon", 4208, "en/romance/maybe-meant-to-be", webtoonsRun(125, time.Date(2026, 2, 18, 0, 0, 0, 0, time.UTC)))
 
 			server := httptest.NewServer(mux)
 			defer server.Close()
@@ -407,136 +411,85 @@ func TestWebtoonsResolveKeepsOnlyAURLNamingTheSameTitle(t *testing.T) {
 	}
 }
 
-// gappedEpisodeListServer serves a title whose episodes run from latest down
-// to 1, ten rows a page, with the numbers in missing taken down. Every page
-// served is counted in fetches.
-func gappedEpisodeListServer(latest int, missing map[int]bool, fetches *atomic.Int32) *httptest.Server {
-	var episodes []int
-	for number := latest; number >= 1; number-- {
-		if !missing[number] {
-			episodes = append(episodes, number)
-		}
-	}
+// TestWebtoonsEpisodeListFollowsTheCursor pins a list longer than one page:
+// the next page is asked for after the cursor the last one named, the #N keep
+// counting across the pages, and a page answered twice (a cursor that does
+// not move forward) neither repeats its episodes nor loops.
+func TestWebtoonsEpisodeListFollowsTheCursor(t *testing.T) {
+	newest := time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)
+	run := webtoonsRun(7, newest, 4)
 
+	var mu sync.Mutex
+	var asked []string
 	mux := http.NewServeMux()
-	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, r *http.Request) {
-		page := 1
-		if raw := r.URL.Query().Get("page"); raw != "" {
-			page, _ = strconv.Atoi(raw)
-		}
-		fetches.Add(1)
-
-		var body strings.Builder
-		body.WriteString(`<html><body><ul id="_listUl">`)
-		for index := (page - 1) * 10; index < page*10 && index >= 0 && index < len(episodes); index++ {
-			number := episodes[index]
-			fmt.Fprintf(&body, `<li class="_episodeItem" data-episode-no="%d"><a href="https://www.webtoons.com/en/x/ep-%d/viewer?title_no=4208&episode_no=%d"><span class="date">Jan 1, 2026</span></a></li>`, number, number, number)
-		}
-		body.WriteString(`</ul></body></html>`)
-		_, _ = w.Write([]byte(body.String()))
+	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<html><head><meta property="og:title" content="Space Boy" /></head><body></body></html>`))
 	})
-	return httptest.NewServer(mux)
-}
-
-// TestWebtoonsResolveChapterURLStepsPastNumberingGaps pins the page search: a
-// taken-down episode above the target moves it onto an earlier page than the
-// ten-rows-a-page estimate, and the lookup steps toward it instead of
-// answering "not carried" from the one estimated page.
-func TestWebtoonsResolveChapterURLStepsPastNumberingGaps(t *testing.T) {
-	var fetches atomic.Int32
-	server := gappedEpisodeListServer(150, map[int]bool{140: true}, &fetches)
+	mux.HandleFunc("/api/v1/webtoon/400/episodes", func(w http.ResponseWriter, r *http.Request) {
+		cursor := r.URL.Query().Get("cursor")
+		mu.Lock()
+		asked = append(asked, r.URL.Query().Get("pageSize")+"@"+cursor)
+		mu.Unlock()
+		switch cursor {
+		case "":
+			_, _ = w.Write([]byte(webtoonsEpisodesJSON(400, "en/sf/space-boy", 3, run[:3])))
+		case "3":
+			_, _ = w.Write([]byte(webtoonsEpisodesJSON(400, "en/sf/space-boy", 6, run[3:5])))
+		case "6":
+			// Answers the page before again, then the rest, and names the
+			// same cursor once more.
+			_, _ = w.Write([]byte(webtoonsEpisodesJSON(400, "en/sf/space-boy", 6, run[3:])))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	server := httptest.NewServer(mux)
 	defer server.Close()
 
 	connector := NewConnectorWithOptions(server.URL, []string{"webtoons.com"}, &http.Client{Timeout: 5 * time.Second})
-	titleURL := "https://www.webtoons.com/en/x/list?title_no=4208"
+	seriesURL := "https://www.webtoons.com/en/sf/space-boy/list?title_no=400"
+	resolved, err := connector.ResolveByURL(context.Background(), seriesURL)
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	// Episodes 1-3, 5-7: six published, the newest shown as #6.
+	if resolved.LatestChapter == nil || *resolved.LatestChapter != 6 {
+		t.Fatalf("expected latest chapter 6, got %v", resolved.LatestChapter)
+	}
+	if want := "1000@,1000@3,1000@6"; strings.Join(asked, ",") != want {
+		t.Fatalf("expected pages %s, got %s", want, strings.Join(asked, ","))
+	}
 
-	chapterURL, err := connector.ResolveChapterURL(context.Background(), titleURL, 100)
+	chapterURL, err := connector.ResolveChapterURL(context.Background(), seriesURL, 4)
 	if err != nil {
 		t.Fatalf("resolve chapter url failed: %v", err)
 	}
-	if want := "https://www.webtoons.com/en/x/ep-100/viewer?title_no=4208&episode_no=100"; chapterURL != want {
+	if want := "https://www.webtoons.com/en/sf/space-boy/episode-5/viewer?title_no=400&episode_no=5"; chapterURL != want {
 		t.Fatalf("expected %s, got %s", want, chapterURL)
-	}
-
-	// The taken-down episode itself is not carried, and finding that out costs
-	// page one and the estimated page 2 (139..130), whose step back lands on
-	// page one again: no walk across the list.
-	fetches.Store(0)
-	_, err = connector.ResolveChapterURL(context.Background(), titleURL, 140)
-	if !errors.Is(err, connectors.ErrChapterNotFound) {
-		t.Fatalf("expected the typed not-found verdict for the missing episode, got %v", err)
-	}
-	if got := fetches.Load(); got != 2 {
-		t.Fatalf("expected 2 page fetches, got %d", got)
 	}
 }
 
-// TestWebtoonsResolveChapterURLReportsAFailedPageFetch pins that a page that
-// could not be read comes back as that failure, not as the site saying it does
-// not carry the episode.
-func TestWebtoonsResolveChapterURLReportsAFailedPageFetch(t *testing.T) {
-	var fetches atomic.Int32
-	gapped := gappedEpisodeListServer(150, nil, &fetches)
-	defer gapped.Close()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("page") != "" {
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		gapped.Config.Handler.ServeHTTP(w, r)
-	}))
+// TestWebtoonsResolveChapterURLReportsAFailedListFetch pins that a list that
+// could not be read comes back as that failure, not as the site saying it
+// does not carry the episode.
+func TestWebtoonsResolveChapterURLReportsAFailedListFetch(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/webtoon/4208/episodes", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	})
+	server := httptest.NewServer(mux)
 	defer server.Close()
 
 	connector := NewConnectorWithOptions(server.URL, []string{"webtoons.com"}, &http.Client{Timeout: 5 * time.Second})
 	_, err := connector.ResolveChapterURL(context.Background(), "https://www.webtoons.com/en/x/list?title_no=4208", 100)
 	if err == nil {
-		t.Fatal("expected the failed page fetch to be reported")
+		t.Fatal("expected the failed list fetch to be reported")
 	}
 	if errors.Is(err, connectors.ErrChapterNotFound) {
-		t.Fatalf("a failed page fetch must not read as not carried, got %v", err)
+		t.Fatalf("a failed list fetch must not read as not carried, got %v", err)
 	}
 	if !connectors.IsHTTPStatus(err, http.StatusServiceUnavailable) {
 		t.Fatalf("expected the 503 to be carried, got %v", err)
-	}
-}
-
-// TestWebtoonsResolveChapterURLPagesTheSluggedList pins the paging against the
-// live site's redirect: the bare episodeList URL lands on the slugged list and
-// loses its page number on the way, so every later page used to come back as
-// page one and an episode past it read as not carried. Pages are asked for on
-// the address page one landed on.
-func TestWebtoonsResolveChapterURLPagesTheSluggedList(t *testing.T) {
-	var fetches atomic.Int32
-	gapped := gappedEpisodeListServer(150, nil, &fetches)
-	defer gapped.Close()
-
-	var sluggedPages []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/episodeList":
-			http.Redirect(w, r, "/en/x/list?title_no="+r.URL.Query().Get("titleNo"), http.StatusMovedPermanently)
-		case "/en/x/list":
-			sluggedPages = append(sluggedPages, r.URL.Query().Get("page"))
-			listed := r.Clone(r.Context())
-			listed.URL.Path = "/episodeList"
-			gapped.Config.Handler.ServeHTTP(w, listed)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	connector := NewConnectorWithOptions(server.URL, []string{"webtoons.com"}, &http.Client{Timeout: 5 * time.Second})
-	chapterURL, err := connector.ResolveChapterURL(context.Background(), "https://www.webtoons.com/en/x/list?title_no=4208", 100)
-	if err != nil {
-		t.Fatalf("resolve chapter url failed: %v", err)
-	}
-	if want := "https://www.webtoons.com/en/x/ep-100/viewer?title_no=4208&episode_no=100"; chapterURL != want {
-		t.Fatalf("expected %s, got %s", want, chapterURL)
-	}
-	if strings.Join(sluggedPages, ",") != ",6" {
-		t.Fatalf("expected page one then page 6 on the slugged list, got %q", sluggedPages)
 	}
 }
 
@@ -556,10 +509,9 @@ func TestWebtoonsApostropheTitleIsNotCutOff(t *testing.T) {
 	<link rel="canonical" href="https://www.webtoons.com/en/fantasy/a-villains-will-to-survive/list?title_no=5000" />
 	<meta property="og:title" content="A Villain's Will to Survive" />
 	<meta property="og:image" content="https://swebtoon-phinf.pstatic.net/cover's.jpg" />
-</head><body>
-	<li class="_episodeItem" data-episode-no="49"><a href="https://www.webtoons.com/en/fantasy/a-villains-will-to-survive/ep-49/viewer?title_no=5000&episode_no=49"><span class="date">Mar 20, 2026</span></a></li>
-</body></html>`))
+</head><body></body></html>`))
 	})
+	serveEpisodes(mux, "webtoon", 5000, "en/fantasy/a-villains-will-to-survive", webtoonsRun(49, time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)))
 
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -586,16 +538,15 @@ func TestWebtoonsApostropheTitleIsNotCutOff(t *testing.T) {
 	}
 }
 
-// resolveMetadataTestPage serves one episode-list page made of head and body
-// around a single episode row, and resolves it.
+// resolveMetadataTestPage serves one episode-list page made of head and body,
+// with a 410-episode list, and resolves it.
 func resolveMetadataTestPage(t *testing.T, head string, body string) *connectors.MangaResult {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `<html><head><meta property="og:title" content="Space Boy" />%s</head><body>%s
-<li class="_episodeItem" data-episode-no="410"><a href="https://www.webtoons.com/en/sf/space-boy/ep-410/viewer?title_no=400&episode_no=410"><span class="date">Nov 6, 2026</span></a></li>
-</body></html>`, head, body)
+		fmt.Fprintf(w, `<html><head><meta property="og:title" content="Space Boy" />%s</head><body>%s</body></html>`, head, body)
 	})
+	serveEpisodes(mux, "webtoon", 400, "en/sf/space-boy", webtoonsRun(410, time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)))
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
@@ -691,9 +642,10 @@ func TestWebtoonsSeriesStatus(t *testing.T) {
 }
 
 // The episode-list markup of a finished series the site now sells in its app,
-// cut from the live page (Lore Olympus, 2026-11-08): the app-only notice, the
-// free preview's rows (episodes 9 down to 1 of a run that ended at 280) and
-// the share script's stamp of the last episode going up, 2024-06-23.
+// cut from the live page (Lore Olympus, 2026-11-08): the app-only notice and
+// the share script's stamp of the last episode going up, 2024-06-23. Its
+// episode list is the free preview, episodes 9 down to 1 of a run that ended
+// at 280.
 const (
 	appOnlyNoticeMarkup = `<div class="detail_install_app">
 	<strong>Read more episodes on the app!</strong><br/>Scan the QR code to download the <em>WEBTOON</em> app on the App Store or Google Play.
@@ -703,24 +655,10 @@ const (
 	loreOlympusRegistered  = "1719104476000"
 )
 
-// webtoonsEpisodeRow is one row of the live episode list's markup.
-func webtoonsEpisodeRow(titleNo int, episodeNo int, date string) string {
-	return fmt.Sprintf(`<li class="_episodeItem detail_list_item" id="episode_%[2]d" data-episode-no="%[2]d">
-	<a href="https://www.webtoons.com/en/romance/lore-olympus/episode-%[2]d/viewer?title_no=%[1]d&episode_no=%[2]d" class="detail_list_link">
-		<span class="thmb"><img src="https://webtoon-phinf.pstatic.net/thumb.png?type=f160_151" width="77" height="73" alt="Episode %[2]d"></span>
-		<span class="subj"><span>Episode %[2]d</span></span>
-		<span class="manage_blank"></span>
-		<span class="date">%[3]s</span>
-		<span class="like_area _likeitArea"><em class="ico_like _btnLike _likeMark">like</em>289,384</span>
-		<span class="tx">#%[2]d</span>
-	</a>
-</li>`, titleNo, episodeNo, date)
-}
-
 // webtoonsEpisodeListPage assembles an episode-list page the way the live one
 // lays it out: notice above the list, schedule line in the aside, and the
 // share script carrying the last-registered stamp (left out when empty).
-func webtoonsEpisodeListPage(title string, notice string, dayInfo string, registered string, rows ...string) string {
+func webtoonsEpisodeListPage(title string, notice string, dayInfo string, registered string) string {
 	script := ""
 	if registered != "" {
 		script = fmt.Sprintf(`<script type="text/javascript">
@@ -743,9 +681,7 @@ func webtoonsEpisodeListPage(title string, notice string, dayInfo string, regist
 	<div class="detail_body banner">
 		<div class="detail_list_area">
 			%s
-			<ul id="_listUl" class="detail_list">
-			%s
-			</ul>
+			<ul id="_listUl" class="detail_list"></ul>
 		</div>
 		<div class="aside detail" id="_asideDetail">
 			%s
@@ -753,7 +689,17 @@ func webtoonsEpisodeListPage(title string, notice string, dayInfo string, regist
 	</div>
 	%s
 </body>
-</html>`, title, notice, strings.Join(rows, "\n"), dayInfo, script)
+</html>`, title, notice, dayInfo, script)
+}
+
+// mustDay reads a day the way the site's list prints it, as midnight UTC.
+func mustDay(t *testing.T, day string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse("Jan 2, 2006", day)
+	if err != nil {
+		t.Fatalf("parse %q: %v", day, err)
+	}
+	return parsed
 }
 
 // TestWebtoonsCompletedFreePreviewReportsNoChapter pins the finished series
@@ -764,14 +710,14 @@ func webtoonsEpisodeListPage(title string, notice string, dayInfo string, regist
 // finds the free episodes while calling the sold ones not carried, in one
 // fetch.
 func TestWebtoonsCompletedFreePreviewReportsNoChapter(t *testing.T) {
-	var rows []string
 	dates := []string{"Mar 4, 2018", "Mar 4, 2018", "Mar 4, 2018", "Mar 4, 2018", "Mar 11, 2018", "Mar 18, 2018", "Mar 25, 2018", "Apr 1, 2018", "Apr 8, 2018"}
-	for episode := 9; episode >= 1; episode-- {
-		rows = append(rows, webtoonsEpisodeRow(1320, episode, dates[episode-1]))
+	var preview []webtoonsEpisode
+	for episode := 1; episode <= 9; episode++ {
+		preview = append(preview, webtoonsEpisode{no: episode, released: mustDay(t, dates[episode-1])})
 	}
-	page := webtoonsEpisodeListPage("Lore Olympus", appOnlyNoticeMarkup, completedDayInfoMarkup, loreOlympusRegistered, rows...)
+	page := webtoonsEpisodeListPage("Lore Olympus", appOnlyNoticeMarkup, completedDayInfoMarkup, loreOlympusRegistered)
 
-	var fetches atomic.Int32
+	var listFetches atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/en/search", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(webtoonsSearchPage([]string{
@@ -779,12 +725,15 @@ func TestWebtoonsCompletedFreePreviewReportsNoChapter(t *testing.T) {
 		}, nil)))
 	})
 	mux.HandleFunc("/episodeList", func(w http.ResponseWriter, r *http.Request) {
-		fetches.Add(1)
-		if r.URL.Query().Get("titleNo") != "1320" || r.URL.Query().Get("page") != "" {
+		if r.URL.Query().Get("titleNo") != "1320" {
 			http.NotFound(w, r)
 			return
 		}
 		_, _ = w.Write([]byte(page))
+	})
+	mux.HandleFunc("/api/v1/webtoon/1320/episodes", func(w http.ResponseWriter, _ *http.Request) {
+		listFetches.Add(1)
+		_, _ = w.Write([]byte(webtoonsEpisodesJSON(1320, "en/romance/lore-olympus", 0, preview)))
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -822,82 +771,94 @@ func TestWebtoonsCompletedFreePreviewReportsNoChapter(t *testing.T) {
 		t.Fatalf("expected %s, got %s", want, chapterURL)
 	}
 
-	fetches.Store(0)
+	listFetches.Store(0)
 	if _, err := connector.ResolveChapterURL(context.Background(), titleURL, 280); !errors.Is(err, connectors.ErrChapterNotFound) {
 		t.Fatalf("expected a sold episode to be not carried, got %v", err)
 	}
-	if got := fetches.Load(); got != 1 {
-		t.Fatalf("expected 1 page fetch, got %d", got)
+	if got := listFetches.Load(); got != 1 {
+		t.Fatalf("expected 1 list fetch, got %d", got)
 	}
 }
 
 // TestWebtoonsFreePreviewDetection pins which lists count as a free preview.
 // Only a finished series qualifies, the page's last-registered stamp decides
-// when it can be compared with the newest row, and the app-only notice decides
-// only when it cannot. The stamps and dates are the live pages' (2026-11-08).
+// when it can be compared with the newest episode, and the app-only notice
+// decides only when it cannot. The stamps and dates are the live pages'
+// (2026-11-08).
 func TestWebtoonsFreePreviewDetection(t *testing.T) {
 	ongoingDayInfo := `<p class="day_info"><span class="txt_ico_up">UP</span>EVERY FRIDAY</p>`
-	undatedRow := strings.Replace(webtoonsEpisodeRow(1320, 9, "Apr 8, 2018"), "Apr 8, 2018", "", 1)
 	cases := []struct {
 		name       string
 		notice     string
 		dayInfo    string
 		registered string
-		row        string
+		newest     int
+		released   string  // "" for an undated newest episode
 		want       float64 // 0 for no chapter
 	}{
 		{
-			name: "finished, stamp years after the newest row", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
-			registered: loreOlympusRegistered, row: webtoonsEpisodeRow(1320, 9, "Apr 8, 2018"), want: 0,
+			name: "finished, stamp years after the newest episode", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
+			registered: loreOlympusRegistered, newest: 9, released: "Apr 8, 2018", want: 0,
 		},
 		{
-			name: "finished, stamp years after the newest row, no notice", dayInfo: completedDayInfoMarkup,
-			registered: loreOlympusRegistered, row: webtoonsEpisodeRow(1320, 9, "Apr 8, 2018"), want: 0,
+			name: "finished, stamp years after the newest episode, no notice", dayInfo: completedDayInfoMarkup,
+			registered: loreOlympusRegistered, newest: 9, released: "Apr 8, 2018", want: 0,
 		},
 		{
-			// SubZero: finished, whole list, row and stamp the same day.
-			name: "finished, stamp on the newest row's day", dayInfo: completedDayInfoMarkup,
-			registered: "1792970100000", row: webtoonsEpisodeRow(1468, 278, "Oct 25, 2026"), want: 278,
+			// SubZero: finished, whole list, episode and stamp the same day.
+			name: "finished, stamp on the newest episode's day", dayInfo: completedDayInfoMarkup,
+			registered: "1792970100000", newest: 278, released: "Oct 25, 2026", want: 278,
 		},
 		{
 			// A short finished series that shows the notice yet lists through
 			// its last registered episode.
-			name: "finished, notice, stamp the day after the newest row", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
-			registered: "1547737224000", row: webtoonsEpisodeRow(1488, 10, "Jan 16, 2019"), want: 10,
+			name: "finished, notice, stamp the day after the newest episode", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
+			registered: "1547737224000", newest: 10, released: "Jan 16, 2019", want: 10,
 		},
 		{
 			name: "finished, notice, no stamp", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
-			row: webtoonsEpisodeRow(1320, 9, "Apr 8, 2018"), want: 0,
+			newest: 9, released: "Apr 8, 2018", want: 0,
 		},
 		{
-			name: "finished, notice, undated newest row", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
-			registered: loreOlympusRegistered, row: undatedRow, want: 0,
+			name: "finished, notice, undated newest episode", notice: appOnlyNoticeMarkup, dayInfo: completedDayInfoMarkup,
+			registered: loreOlympusRegistered, newest: 9, want: 0,
 		},
 		{
 			name: "finished, neither notice nor stamp", dayInfo: completedDayInfoMarkup,
-			row: webtoonsEpisodeRow(1468, 278, "Oct 25, 2026"), want: 278,
+			newest: 278, released: "Oct 25, 2026", want: 278,
 		},
 		{
 			// I Love Yoo: running, with app-only episodes ahead of the web.
 			name: "running, notice", notice: appOnlyNoticeMarkup, dayInfo: ongoingDayInfo,
-			registered: "1792717272000", row: webtoonsEpisodeRow(986, 307, "Oct 22, 2026"), want: 307,
+			registered: "1792717272000", newest: 307, released: "Oct 22, 2026", want: 307,
 		},
 		{
-			name: "running, stamp years after the newest row", notice: appOnlyNoticeMarkup, dayInfo: ongoingDayInfo,
-			registered: loreOlympusRegistered, row: webtoonsEpisodeRow(1320, 9, "Apr 8, 2018"), want: 9,
+			name: "running, stamp years after the newest episode", notice: appOnlyNoticeMarkup, dayInfo: ongoingDayInfo,
+			registered: loreOlympusRegistered, newest: 9, released: "Apr 8, 2018", want: 9,
 		},
 		{
 			name: "unknown status, notice, no stamp", notice: appOnlyNoticeMarkup,
-			row: webtoonsEpisodeRow(1320, 9, "Apr 8, 2018"), want: 9,
+			newest: 9, released: "Apr 8, 2018", want: 9,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			page := webtoonsEpisodeListPage("Some Title", tc.notice, tc.dayInfo, tc.registered, tc.row)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			page := webtoonsEpisodeListPage("Some Title", tc.notice, tc.dayInfo, tc.registered)
+			episodes := webtoonsRun(tc.newest, time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC))
+			for index := range episodes {
+				// Older episodes undated, so the newest decides on its own.
+				episodes[index].released = time.Time{}
+			}
+			if tc.released != "" {
+				episodes[len(episodes)-1].released = mustDay(t, tc.released)
+			}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/episodeList", func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(page))
-			}))
+			})
+			serveEpisodes(mux, "webtoon", 1320, "en/x", episodes)
+			server := httptest.NewServer(mux)
 			defer server.Close()
 
 			connector := NewConnectorWithOptions(server.URL, []string{"webtoons.com"}, &http.Client{Timeout: 5 * time.Second})
@@ -911,7 +872,7 @@ func TestWebtoonsFreePreviewDetection(t *testing.T) {
 			case tc.want != 0 && (resolved.LatestChapter == nil || *resolved.LatestChapter != tc.want):
 				t.Fatalf("expected chapter %v, got %v", tc.want, resolved.LatestChapter)
 			case tc.want != 0 && resolved.LastUpdatedAt == nil:
-				t.Fatal("expected the newest row's date with its number")
+				t.Fatal("expected the newest episode's date with its number")
 			case tc.want == 0 && resolved.LastUpdatedAt != nil:
 				t.Fatalf("expected no date without a chapter, got %v", resolved.LastUpdatedAt)
 			}
@@ -919,26 +880,10 @@ func TestWebtoonsFreePreviewDetection(t *testing.T) {
 	}
 }
 
-// webtoonsCanvasListPage is a Canvas episode list cut down from the live page
-// (Step by step, 2026-12-18): a canonical on /en/canvas/, rows whose viewer
-// links carry the reading language and whose dates sit on their own line, the
-// creator's EDIT link inside each row, and no schedule line.
-func webtoonsCanvasListPage(titleNo int, slug string, title string, episodes ...int) string {
-	var rows strings.Builder
-	for _, episode := range episodes {
-		fmt.Fprintf(&rows, `
-<li class="_episodeItem detail_list_item" id="episode_%[3]d" data-episode-no="%[3]d">
-<a href="https://www.webtoons.com/en/canvas/%[2]s/episode-%[3]d/viewer?title_no=%[1]d&episode_no=%[3]d&readingLanguageCode=en" class="detail_list_link">
-		<span class="subj"><span>EPISODE %[3]d</span></span>
-		<span class="date">
-		Dec %[3]d, 2025
-		</span>
-	</a>
-	<span class="manage">
-		<a href="#" data-episode-no="%[3]d" class="btn_type6 _btnEpisodeEdit">EDIT</a>
-	</span>
-</li>`, titleNo, slug, episode)
-	}
+// webtoonsCanvasListPage is a Canvas series page cut down from the live one
+// (Step by step, 2026-12-18): a canonical on /en/canvas/, the creator's meta
+// tags, no schedule line, and the share script's Canvas flag.
+func webtoonsCanvasListPage(titleNo int, slug string, title string) string {
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
@@ -950,22 +895,24 @@ func webtoonsCanvasListPage(titleNo int, slug string, title string, episodes ...
 <body>
 	<div class="detail_body challenge">
 		<div class="detail_list_area">
-			<ul id="_listUl" class="detail_list">%[4]s
-			</ul>
+			<ul id="_listUl" class="detail_list"></ul>
 		</div>
 	</div>
 	<script>window.__episodeListState__ = { shareComponentParam : { isChallenge : true, fbRefresh : "1797608598000" } }; var logParam = { representGenre: 'ROMANCE' };</script>
 </body>
-</html>`, titleNo, slug, title, rows.String())
+</html>`, titleNo, slug, title)
 }
 
 // TestWebtoonsSearchFindsCanvasTitles pins the reported miss: "Step by step"
 // is a Canvas series, which the search API (Originals only) never returned.
 // The search page lists it after the Originals, and a Canvas title resolves,
-// polls and links its chapters through the Canvas list. Canvas numbers its
-// titles apart from Originals — 8196 is one of each on the live site — so the
-// two hits sharing a number are two series, each read from its own list.
+// polls and links its chapters through the Canvas list and episodes. Canvas
+// numbers its titles apart from Originals — 8196 is one of each on the live
+// site — so the two hits sharing a number are two series, each read from its
+// own list. The Canvas one lost its episode 13, so its newest, episode_no 26,
+// is the #25 the site shows.
 func TestWebtoonsSearchFindsCanvasTitles(t *testing.T) {
+	newest := time.Date(2026, 12, 18, 3, 3, 18, 0, time.UTC)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/en/search", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("keyword") != "Step by step" {
@@ -986,18 +933,21 @@ func TestWebtoonsSearchFindsCanvasTitles(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		_, _ = w.Write([]byte(webtoonsEpisodeListPage("Step by Step", "", "", "", webtoonsEpisodeRow(8196, 120, "Dec 1, 2026"))))
+		_, _ = w.Write([]byte(webtoonsEpisodeListPage("Step by Step", "", "", "")))
 	})
 	mux.HandleFunc("/challenge/episodeList", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("titleNo") {
 		case "8196":
-			_, _ = w.Write([]byte(webtoonsCanvasListPage(8196, "step-by-step", "Step by step", 26, 25, 24)))
+			_, _ = w.Write([]byte(webtoonsCanvasListPage(8196, "step-by-step", "Step by step")))
 		case "1017187":
-			_, _ = w.Write([]byte(webtoonsCanvasListPage(1017187, "a-step-by-step-guide", "a step-by-step guide on how to gouge out your eyes", 3)))
+			_, _ = w.Write([]byte(webtoonsCanvasListPage(1017187, "a-step-by-step-guide", "a step-by-step guide on how to gouge out your eyes")))
 		default:
 			http.NotFound(w, r)
 		}
 	})
+	serveEpisodes(mux, "webtoon", 8196, "en/drama/step-by-step", webtoonsRun(120, newest))
+	serveEpisodes(mux, "canvas", 8196, "en/canvas/step-by-step", webtoonsRun(26, newest, 13))
+	serveEpisodes(mux, "canvas", 1017187, "en/canvas/a-step-by-step-guide", webtoonsRun(3, newest))
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
@@ -1018,7 +968,7 @@ func TestWebtoonsSearchFindsCanvasTitles(t *testing.T) {
 	}
 	want := []string{
 		"8196|Step by Step|false|120",
-		"canvas-8196|Step by step|true|26",
+		"canvas-8196|Step by step|true|25",
 		"canvas-1017187|a step-by-step guide on how to gouge out your eyes|true|3",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -1036,25 +986,31 @@ func TestWebtoonsSearchFindsCanvasTitles(t *testing.T) {
 	if resolved.SourceItemID != "canvas-8196" || resolved.URL != canvasURL || !resolved.SelfPublished {
 		t.Fatalf("expected the Canvas title, got %q at %s (self-published %v)", resolved.SourceItemID, resolved.URL, resolved.SelfPublished)
 	}
-	if resolved.LatestChapter == nil || *resolved.LatestChapter != 26 {
-		t.Fatalf("expected latest chapter 26, got %v", resolved.LatestChapter)
+	if resolved.LatestChapter == nil || *resolved.LatestChapter != 25 {
+		t.Fatalf("expected latest chapter 25, got %v", resolved.LatestChapter)
 	}
-	if resolved.LastUpdatedAt == nil || resolved.LastUpdatedAt.Format("2006-01-02") != "2025-12-26" {
-		t.Fatalf("expected the newest row's date 2025-12-26, got %v", resolved.LastUpdatedAt)
+	if resolved.LastUpdatedAt == nil || !resolved.LastUpdatedAt.Equal(newest) {
+		t.Fatalf("expected the newest episode's release %v, got %v", newest, resolved.LastUpdatedAt)
 	}
 	if resolved.Metadata == nil || strings.Join(resolved.Metadata.Genres, "|") != "Romance" || resolved.Metadata.Status != "" {
 		t.Fatalf("expected genre Romance and no status, got %+v", resolved.Metadata)
 	}
 
-	chapterURL, err := connector.ResolveChapterURL(context.Background(), canvasURL, 25)
-	if err != nil {
-		t.Fatalf("resolve chapter url failed: %v", err)
+	for chapter, want := range map[float64]string{
+		25: "https://www.webtoons.com/en/canvas/step-by-step/episode-26/viewer?title_no=8196&episode_no=26",
+		13: "https://www.webtoons.com/en/canvas/step-by-step/episode-14/viewer?title_no=8196&episode_no=14",
+		3:  "https://www.webtoons.com/en/canvas/step-by-step/episode-3/viewer?title_no=8196&episode_no=3",
+	} {
+		chapterURL, err := connector.ResolveChapterURL(context.Background(), canvasURL, chapter)
+		if err != nil {
+			t.Fatalf("resolve chapter %v url failed: %v", chapter, err)
+		}
+		if chapterURL != want {
+			t.Fatalf("chapter %v: expected %s, got %s", chapter, want, chapterURL)
+		}
 	}
-	if want := "https://www.webtoons.com/en/canvas/step-by-step/episode-25/viewer?title_no=8196&episode_no=25&readingLanguageCode=en"; chapterURL != want {
-		t.Fatalf("expected %s, got %s", want, chapterURL)
-	}
-	if _, err := connector.ResolveChapterURL(context.Background(), canvasURL, 27); !errors.Is(err, connectors.ErrChapterNotFound) {
-		t.Fatalf("expected an episode past the newest to be not carried, got %v", err)
+	if _, err := connector.ResolveChapterURL(context.Background(), canvasURL, 26); !errors.Is(err, connectors.ErrChapterNotFound) {
+		t.Fatalf("expected #26 to be not carried, got %v", err)
 	}
 }
 
