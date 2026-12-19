@@ -38,7 +38,7 @@ hid is `id`, chapter ids are strings (`"7me59zz"`), and the reader URL is
 
 ## Where the keys come from
 
-The key ID (`utl` on 2026-12-17) and both 32-byte keys (HMAC first, AES second)
+The key ID (`utl` on 2026-12-17, `2z2` since 2026-12-19) and both 32-byte keys (HMAC first, AES second)
 are compiled into MangaFire's VM-obfuscated `polyfill-*` chunk. Its namespace
 object (`vmO_cf0994` in this build) has `_readKeys()`, which returns
 `{ko: keyID, ja: Promise<HMAC key>, es: Promise<AES-GCM key>}` and builds them
@@ -88,9 +88,15 @@ run and fails if the result is not the embedded file, so the two cannot drift.
 
 ## Provenance
 
-- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxrg1ndtBlNeMmVb.js`
-  (369,462 bytes, SHA-256 `168C5CE4…6DD1F6`), imported by the page's `main-*.js`.
-- Captured: 2026-12-17. Byte for byte upstream; do not hand-edit.
+- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxtrzyxoAJ0bjXvX.js`
+  (368,941 bytes, SHA-256 `FC4F1904…147EC6`), imported by the page's `main-*.js`
+  (`window.__build` `a8296b5b2d1f0d7d278685a49895d0df`). Key ID `2z2`.
+- Captured: 2026-12-19. Byte for byte upstream; do not hand-edit.
+- History: the first vendored chunk (2026-12-17, `polyfill-mxrg1ndtBlNeMmVb.js`,
+  build `a110c4cf…`, key ID `utl`) was retired within two days, on
+  2026-12-19 between 01:55 UTC (last answer the Pi got with it) and 05:00 UTC
+  (`key_retired` in its Source health). The refresh needed no code change: the import and
+  export kept their shape and only the runtime chunk's file name moved.
 
 ## When to refresh
 

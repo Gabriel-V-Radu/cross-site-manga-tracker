@@ -13,10 +13,10 @@ import (
 )
 
 // liveSealedAnswer is the body /api/v2/titles?keyword=solo+leveling&limit=1
-// answered with on 2026-12-17, from the build signer_bundle.js was captured
-// from (window.__build "a110c4cf1797fcefd8f649b82b71cad1"): the nonce, then
+// answered with on 2026-12-19, from the build signer_bundle.js was captured
+// from (window.__build "a8296b5b2d1f0d7d278685a49895d0df"): the nonce, then
 // AES-GCM over raw deflate.
-const liveSealedAnswer = "jiJ6IP/OeqcsVO9ZeDOERzy6KH1Ishx8w9Sxa2O7J2wZ6xZQhFy+9KfB4PAMt85lUNWNh2Wf2j/B2mXmfWb+9G6GkzlfZX6TIwVVd6azbvyyqvLJMD1Mf5IEFJEPfkmy+ad6tsZvGZjZ6d02aR6KBCukA+H5p3K5qCB7ZDqharmVCYc7G6IL1O+clVHLrZlScmQ110yOZcxsmjS0Pi2kmhnR3LQ0anZsA/ixTkeaDwhCVPcVLP2wIGmOzCwyNuFRmNdqIkpK3Xz4KFMOs5scsflO8wbAwV+espV+bwIRU2LZzCb+C2er2ESdbWjxZu2l+GXccZO6SUfRPtriOz0v1eB9smokJlR8ZauKLoT6j1mkM7egayRPx9v1zS1Q5demH1mxtZtEg431SkigLYJoMOzjnjIVUgsMHDgszTTM9gE="
+const liveSealedAnswer = "8n9FWufHWajJs6/X1HoNZewjD73q6w/QEKie4aaKvICMABCTLBOVo6tYwhP7pPVAB+PywqQVhYc0dtnkdIoO7NCuonXBqeoK18BSWkLP9DsRIWQ8D7kxZ0vGKqoOBJFkZQG2NIZVr3OlejnWVRChuzYCnl8QXk7/echtjPmySOzfdgQONtnd0BAUHfOnMJtLogGgQPq4q3nWXyssK8O6j2rpvB79+dGm8xuL0vpJe+KXDDHsnujFQCjwErWSWgLMPl7iM5dgUmeVAlEyuV5xGzdwoYqHVD4GVgstsnQvY4qn1rto6x4Evar8C55vGbqPzGdyxkIM4ORV8wTulwp7pcnBLxXw03AYpO00bR/Suf1ojFA919u9wZStn4p7m/vPiA+7aw6H6M2GkVY4hbYQgw/9vhKUpzUubh7vrUpSuDQ="
 
 // TestBundleReadsTheSitesKeys pins the vendored bundle against the live site:
 // it must hand back the key ID the site's tokens named and the keys that
@@ -28,10 +28,10 @@ func TestBundleReadsTheSitesKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read keys: %v", err)
 	}
-	if keys.id != "utl" {
-		t.Fatalf("key id = %q, want utl", keys.id)
+	if keys.id != "2z2" {
+		t.Fatalf("key id = %q, want 2z2", keys.id)
 	}
-	if got := fingerprint(keys.sign); got != "10c5d33ace3a663f" {
+	if got := fingerprint(keys.sign); got != "61b8391315d83b70" {
 		t.Fatalf("signing key fingerprint = %s", got)
 	}
 
