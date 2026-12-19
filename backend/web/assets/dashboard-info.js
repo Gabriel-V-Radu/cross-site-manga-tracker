@@ -142,14 +142,20 @@
     };
 
     // The synopsis is clamped to a few lines; "Read more" appears only when
-    // the clamp actually hid something.
+    // the clamp actually hid something. A synopsis that fits is unclamped
+    // too: the clamp's fade-out would otherwise dim its last line with no
+    // "Read more" to explain it.
     var setUpDescription = function (node) {
         var description = node.querySelector('.tracker-info__description');
         var toggle = node.querySelector('[data-toggle-description]');
         if (!description || !toggle) {
             return;
         }
-        toggle.hidden = description.scrollHeight <= description.clientHeight + 2;
+        var fits = description.scrollHeight <= description.clientHeight + 2;
+        toggle.hidden = fits;
+        if (fits) {
+            description.setAttribute('data-collapsed', 'false');
+        }
     };
 
     var show = function (trigger, pinned) {
