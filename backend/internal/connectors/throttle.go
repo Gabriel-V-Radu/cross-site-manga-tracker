@@ -421,8 +421,13 @@ const connectTimeout = 10 * time.Second
 // with connectTimeout in place of its thirty seconds.
 var sharedDialer = &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 
-// sharedTransport is http.DefaultTransport dialing through sharedDialer and
-// bounded by ResponseHeaderTimeout, shared by every throttled client so
+// sharedEdgeFallback dials through sharedDialer, and through another
+// Cloudflare edge when a Cloudflare site's own addresses cannot be reached
+// (see edge_fallback.go).
+var sharedEdgeFallback = newEdgeFallback(sharedDialer.DialContext)
+
+// sharedTransport is http.DefaultTransport dialing through sharedEdgeFallback
+// and bounded by ResponseHeaderTimeout, shared by every throttled client so
 // connections are pooled across connectors exactly as they were on the
 // default transport.
 var sharedTransport = func() http.RoundTripper {
@@ -433,7 +438,7 @@ var sharedTransport = func() http.RoundTripper {
 		return http.DefaultTransport
 	}
 	transport := base.Clone()
-	transport.DialContext = sharedDialer.DialContext
+	transport.DialContext = sharedEdgeFallback.DialContext
 	transport.ResponseHeaderTimeout = ResponseHeaderTimeout
 	return transport
 }()
