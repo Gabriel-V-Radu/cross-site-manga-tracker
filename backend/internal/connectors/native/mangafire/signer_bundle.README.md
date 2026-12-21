@@ -88,15 +88,19 @@ run and fails if the result is not the embedded file, so the two cannot drift.
 
 ## Provenance
 
-- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxtrzyxoAJ0bjXvX.js`
-  (368,941 bytes, SHA-256 `FC4F1904…147EC6`), imported by the page's `main-*.js`
-  (`window.__build` `a8296b5b2d1f0d7d278685a49895d0df`). Key ID `2z2`.
-- Captured: 2026-12-19. Byte for byte upstream; do not hand-edit.
-- History: the first vendored chunk (2026-12-17, `polyfill-mxrg1ndtBlNeMmVb.js`,
-  build `a110c4cf…`, key ID `utl`) was retired within two days, on
-  2026-12-19 between 01:55 UTC (last answer the Pi got with it) and 05:00 UTC
-  (`key_retired` in its Source health). The refresh needed no code change: the import and
-  export kept their shape and only the runtime chunk's file name moved.
+- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxwmvn0mCoA6Udqi.js`
+  (369,233 bytes, SHA-256 `BBC83D87…D90F0D31`), imported by the page's `main-*.js`
+  (`window.__build` `a41e8de08a6a3e59891ed462bf05aa2a`). Key ID `3kz`.
+- Captured: 2026-12-21. Byte for byte upstream; do not hand-edit.
+- History — MangaFire rotates the keys about every two days:
+  - 2026-12-17, `polyfill-mxrg1ndtBlNeMmVb.js`, build `a110c4cf…`, key `utl`;
+    retired 2026-12-19 between 01:55 and 05:00 UTC.
+  - 2026-12-19, `polyfill-mxtrzyxoAJ0bjXvX.js`, build `a8296b5b…`, key `2z2`;
+    retired 2026-12-21 between 02:03 and 05:17 UTC. A build in between
+    (`dc817a63…`, 2026-12-19 evening) kept `2z2`: a new build is not always
+    new keys.
+  - None of the refreshes needed a code change: the import and export kept
+    their shape and only the runtime chunk's file name moved.
 
 ## When to refresh
 
