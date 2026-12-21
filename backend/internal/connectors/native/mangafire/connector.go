@@ -81,8 +81,8 @@ type Connector struct {
 	baseURL    string
 	httpClient *http.Client
 
-	// keys are the API keys the vendored bundle carries (see signer.go and
-	// keys.go).
+	// keys are the API keys: the vendored bundle's at first, the live site's
+	// once MangaFire retires those (see signer.go and keys.go).
 	keys *keySource
 
 	// breaker classifies outages the shared per-host throttle cannot see
@@ -605,11 +605,13 @@ func buildRelatedTitles(title string, slug string, altTitles []string) []string 
 // answer into target.
 //
 // The token is computed over the request URI exactly as sent (path and the
-// encoded query, the vrf appended last), and the answer comes back sealed. A
-// token the API turns down opens the breaker: no retry clears it. Retired or
-// otherwise refused keys mean signer_bundle.js is out of date, which only a
-// refreshed bundle fixes, so that cooldown is long; an expired token is this
-// machine's clock, which may be put right sooner.
+// encoded query, the vrf appended last), and the answer comes back sealed.
+//
+// Keys the API refuses (key_retired, invalid_token) or answers they cannot
+// open mean MangaFire has shipped new keys: the connector reads them from the
+// live site (renewKeys) and sends the request once more. Only when that fails,
+// or the new keys are refused too, does it stand down; an expired token is
+// this machine's clock, which no keys cure, and is not renewed for.
 func (c *Connector) fetchAPI(ctx context.Context, path string, params url.Values, target any) error {
 	requestURI := path
 	if encoded := params.Encode(); encoded != "" {
@@ -625,36 +627,68 @@ func (c *Connector) fetchAPI(ctx context.Context, path string, params url.Values
 		c.breaker.Trip(staleBundleCooldown, "signer bundle unreadable (see signer_bundle.README.md)")
 		return err
 	}
-	endpoint := c.baseURL + requestURI + separator + "vrf=" + url.QueryEscape(keys.token(requestURI, time.Now()))
 
-	body, header, err := c.get(ctx, endpoint, "application/json")
-	var rejection *tokenRejectedError
-	if errors.As(err, &rejection) {
-		reason, cooldown := rejection.explain()
-		c.breaker.Trip(cooldown, reason)
-		return fmt.Errorf("mangafire rejected request token (%s): %w", reason, rejection.status)
-	}
-	if err != nil {
-		return err
-	}
+	for renewed := false; ; renewed = true {
+		endpoint := c.baseURL + requestURI + separator + "vrf=" + url.QueryEscape(keys.token(requestURI, time.Now()))
 
-	plain, err := decodeAnswer(keys, header, body)
-	if errors.Is(err, errSealedBody) {
-		c.breaker.Trip(staleBundleCooldown, "answers no longer open with signer_bundle.js's keys (see signer_bundle.README.md)")
+		body, header, err := c.get(ctx, endpoint, "application/json")
+		var rejection *tokenRejectedError
+		if errors.As(err, &rejection) {
+			var renewErr error
+			if !renewed && rejection.keysStale() {
+				var fresh *apiKeys
+				if fresh, renewErr = c.renewKeys(ctx, keys); renewErr == nil {
+					keys = fresh
+					continue
+				}
+			}
+			reason, cooldown := rejection.explain(renewed, renewErr)
+			c.breaker.Trip(cooldown, reason)
+			return fmt.Errorf("mangafire rejected request token (%s): %w", reason, rejection.status)
+		}
+		if err != nil {
+			return err
+		}
+
+		plain, err := decodeAnswer(keys, header, body)
+		if errors.Is(err, errSealedBody) {
+			var renewErr error
+			if !renewed {
+				var fresh *apiKeys
+				if fresh, renewErr = c.renewKeys(ctx, keys); renewErr == nil {
+					keys = fresh
+					continue
+				}
+			}
+			c.breaker.Trip(staleBundleCooldown, "answers no longer open with the current keys"+renewalOutcome(renewed, renewErr))
+		}
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(plain, target); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(plain, target); err != nil {
-		return fmt.Errorf("decode response: %w", err)
-	}
-	return nil
 }
 
-// staleBundleCooldown is how long the connector stands down when the vendored
-// bundle's keys stop working: until a refreshed bundle is deployed nothing
-// changes, and the other sources cover the trackers meanwhile.
+// staleBundleCooldown is how long the connector stands down when its keys stop
+// working and reading new ones from the live site did not help: that is a
+// change in how the site hands out its keys, which needs a code change, and
+// the other sources cover the trackers meanwhile.
 const staleBundleCooldown = time.Hour
+
+// renewalOutcome finishes a stand-down reason with what the attempt to read
+// new keys came to.
+func renewalOutcome(renewed bool, renewErr error) string {
+	switch {
+	case renewed:
+		return ", even with the keys just read from the live site (see signer_bundle.README.md)"
+	case renewErr != nil:
+		return "; reading new ones from the live site failed: " + renewErr.Error() + " (see signer_bundle.README.md)"
+	}
+	return " (see signer_bundle.README.md)"
+}
 
 // decodeAnswer returns a successful answer's JSON: opened when it comes
 // sealed (application/octet-stream), as is when it comes as plain JSON.
@@ -692,16 +726,24 @@ func (e *tokenRejectedError) Error() string {
 
 func (e *tokenRejectedError) Unwrap() error { return e.status }
 
+// keysStale reports whether new keys might cure the rejection: a retired key
+// or a token the keys did not sign right. A missing token is this code's bug
+// and an expired one the clock's.
+func (e *tokenRejectedError) keysStale() bool {
+	return e.code == tokenRetired || e.code == tokenInvalid
+}
+
 // explain names the rejection's cause for the breaker, and how long to stand
-// down for it.
-func (e *tokenRejectedError) explain() (string, time.Duration) {
+// down for it, given whether the request already went out with renewed keys
+// and why renewing failed if it did.
+func (e *tokenRejectedError) explain(renewed bool, renewErr error) (string, time.Duration) {
 	switch e.code {
 	case tokenExpired:
 		return "signer token expired (is this machine's clock off by more than ten minutes?)", 2 * time.Minute
 	case tokenRetired:
-		return "MangaFire retired the keys in signer_bundle.js (key_retired): refresh it from the live site, see signer_bundle.README.md", staleBundleCooldown
+		return "MangaFire retired the keys (key_retired)" + renewalOutcome(renewed, renewErr), staleBundleCooldown
 	}
-	return "signer token rejected (" + e.code + "; stale signer_bundle.js? see signer_bundle.README.md)", staleBundleCooldown
+	return "signer token rejected (" + e.code + ")" + renewalOutcome(renewed, renewErr), staleBundleCooldown
 }
 
 // parseTokenRejection reads a 403 body as the API's token error, nil when it

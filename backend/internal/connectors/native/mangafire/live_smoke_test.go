@@ -66,3 +66,23 @@ func TestLiveMangaFire(t *testing.T) {
 	}
 	t.Logf("recent updates: %d rows, first %+v", len(updates), updates[0])
 }
+
+// A connector that starts with keys the site does not know must read the
+// current ones from the live site and carry on: the whole renewal path — home
+// page, chunk, lowering, goja, retry — against the real thing.
+func TestLiveMangaFireRenewsStaleKeys(t *testing.T) {
+	connector := NewConnector()
+	stale := mustTestKeys("old", 0x01, 0x02)
+	connector.keys = &keySource{read: func() (*apiKeys, error) { return stale, nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	if err := connector.HealthCheck(ctx); err != nil {
+		t.Fatalf("health check with stale keys did not recover: %v", err)
+	}
+	keys, err := connector.keys.get()
+	if err != nil || keys == stale {
+		t.Fatalf("keys after renewal = %v, %v; want the live site's", keys, err)
+	}
+	t.Logf("renewed to key %s", keys.id)
+}

@@ -53,6 +53,39 @@ type fakeSite struct {
 	// answer, when set, replaces the token check's verdict: tests use it to
 	// make the API reject every token with a given code.
 	answer atomic.Pointer[string]
+
+	// pages are the paths outside the API the site answers (the home page and
+	// its key chunk, for renewals), and pageHits counts requests per path.
+	pages    map[string]fakePage
+	pageHits map[string]int
+}
+
+type fakePage struct {
+	contentType string
+	body        []byte
+}
+
+// servePage makes the site answer path with body; any other path outside the
+// API is a 404.
+func (site *fakeSite) servePage(path string, contentType string, body []byte) {
+	site.mu.Lock()
+	defer site.mu.Unlock()
+	site.pages[path] = fakePage{contentType: contentType, body: body}
+}
+
+// hitsOn is how many requests path has had.
+func (site *fakeSite) hitsOn(path string) int {
+	site.mu.Lock()
+	defer site.mu.Unlock()
+	return site.pageHits[path]
+}
+
+func (site *fakeSite) page(path string) (fakePage, bool) {
+	site.mu.Lock()
+	defer site.mu.Unlock()
+	site.pageHits[path]++
+	page, ok := site.pages[path]
+	return page, ok
 }
 
 // rotate makes the API accept only tokens signed with other keys — and answer
@@ -76,10 +109,16 @@ func (site *fakeSite) rejectEvery(code string) {
 
 func newFakeSite(t *testing.T, api http.Handler) *fakeSite {
 	t.Helper()
-	site := &fakeSite{keys: testKeys}
+	site := &fakeSite{keys: testKeys, pages: map[string]fakePage{}, pageHits: map[string]int{}}
 	site.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, apiRoot+"/") {
-			http.NotFound(w, r)
+			page, ok := site.page(r.URL.Path)
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", page.contentType)
+			_, _ = w.Write(page.body)
 			return
 		}
 		site.apiHits.Add(1)

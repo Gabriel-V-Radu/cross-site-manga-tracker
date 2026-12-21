@@ -47,15 +47,42 @@ with `crypto.subtle.importKey("raw", …)`.
 The page also carries a sealed `window.__config`, but it does **not** feed the
 keys: the bundle reads the same keys with the real config, a garbage one or
 none. So the keys change only when MangaFire ships a new chunk, and then the API
-answers `key_retired` until this bundle is refreshed. Nothing the connector
-fetches at run time can stand in for that: running the live chunk would need
-`esbuild` in the server (goja cannot parse async generators), which was taken
-out of the binary on purpose (below).
+answers `key_retired` to the old ones. Since the relaunch that has happened
+about every two days.
 
-[`signer.go`](signer.go) runs the lowered bundle in `goja` once per process,
-with a shim that records the raw bytes handed to `importKey`; signing and
-opening are done in Go. The shim has to fix three goja gaps the bundle swallows
-silently (it then reads "no keys"):
+## Renewing the keys at run time (since 2026-12-21)
+
+The embedded bundle is only where a process starts. When the API answers
+`key_retired` or `invalid_token`, or an answer does not open, `fetchAPI` calls
+`renewKeys` ([`keys.go`](keys.go)): it fetches the home page, finds the
+`polyfill-*.js` chunk it loads, lowers it exactly as the tests lower the
+vendored one, runs it in goja, and sends the request once more with the keys it
+read. Every connector in the process shares the result, one renewal runs at a
+time, and a failed one is not tried again for ten minutes. Only when the
+renewal fails, or the API refuses the fresh keys too, does the connector stand
+down for an hour, with the reason in the Source health panel. Success logs
+`mangafire read new api keys from the live site` with the chunk and key ID.
+
+That is why `esbuild` is linked into the server again (4.7 MB of the
+linux/arm64 binary). The live chunk is someone else's code run unreviewed: it
+runs where the vendored one always has — goja, with no host access beyond the
+shim's stubs, interrupted after `readKeysTimeout` — and its keys are kept only
+if the API accepts them.
+
+Renewed keys live in memory: a restart begins again from the embedded bundle,
+and if that is stale its first request renews (a page, a chunk and a few
+seconds of CPU on the Pi). Refreshing the vendored bundle now and then keeps
+that step short; it is no longer what keeps MangaFire working.
+
+`TestLiveMangaFireRenewsStaleKeys` (live tag) starts from made-up keys and must
+end up reading the live ones — run it when the renewal is in doubt.
+
+## Running the bundle
+
+[`signer.go`](signer.go) runs a lowered bundle in `goja`, with a shim that
+records the raw bytes handed to `importKey`; signing and opening are done in
+Go. The shim has to fix three goja gaps the bundle swallows silently (it then
+reads "no keys"):
 
 - `Uint8Array.from(string)` throws "Value is not an object" in goja and works in
   browsers — patched to split the string first;
@@ -64,8 +91,9 @@ silently (it then reads "no keys"):
 - the lowering must be strict (`"use strict";` prepended): sloppy mode applies
   Annex-B function hoisting, which shadows the VM's constant pool.
 
-On a breaker trip the Source health panel shows the code: `key_retired` names
-this file, `token_expired` names the clock.
+On a breaker trip the Source health panel shows the code and, for stale keys,
+why the renewal did not help; `token_expired` names the clock, which no keys
+cure and which is not renewed for.
 
 ## The two files
 
@@ -73,18 +101,17 @@ this file, `token_expired` names the clock.
   marks it `-text`: it has bare LFs, and the obfuscator's bytecode lives in
   string literals). `goja` cannot parse it as it comes.
 - `signer_bundle.lowered.js` is that chunk lowered by `esbuild` to ES2017 and
-  is what the server embeds and runs. It is **generated**: never edit it, and
-  never let Git convert its line endings (also `-text`). Before lowering, the
-  test replaces the chunk's one import (`import{n as e}from"./rolldown-runtime-….js"`,
+  is what the server embeds and starts from. It is **generated**: never edit
+  it, and never let Git convert its line endings (also `-text`). Before
+  lowering, `lowerSignerBundle` ([`signer_lower.go`](signer_lower.go))
+  replaces the chunk's one import (`import{n as e}from"./rolldown-runtime-….js"`,
   rolldown's `__export` helper, inlined) and strips its `export{…}` — bundling
   instead fails on the import's const binding.
 
-The lowering used to run inside the server, on the first MangaFire request of
-every process, which linked `esbuild` into the binary for that one call. It is
-done ahead of time now (2026-11): `esbuild` is imported only by the tests,
-which made the linux/arm64 server binary 4.7 MB smaller (38.1 MB to 33.4 MB).
 `TestLoweredSignerBundleIsCurrent` lowers `signer_bundle.js` again on every test
 run and fails if the result is not the embedded file, so the two cannot drift.
+(From 2026-11 to 2026-12-21 the lowering ran only in the tests, to keep
+`esbuild` out of the binary; renewing at run time brought it back.)
 
 ## Provenance
 
@@ -102,10 +129,13 @@ run and fails if the result is not the embedded file, so the two cannot drift.
   - None of the refreshes needed a code change: the import and export kept
     their shape and only the runtime chunk's file name moved.
 
-## When to refresh
+## When to refresh by hand
 
-When the connector reports `key_retired` (or `invalid_token`, or answers that
-no longer open), MangaFire has shipped new keys. To refresh:
+Rotations heal on their own now. Refresh the vendored bundle when the renewal
+itself fails — the Source health panel says "reading new ones from the live
+site failed" or "even with the keys just read from the live site", which means
+the chunk's shape or the key handout changed and the code needs adjusting — or
+simply to shorten the first renewal after a restart. To refresh:
 
 1. Open https://mangafire.to, and find the `polyfill-*.js` chunk in the network
    tab (or in the `main-*.js` imports). Confirm it is the right one: its plain

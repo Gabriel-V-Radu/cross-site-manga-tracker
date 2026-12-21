@@ -44,7 +44,12 @@ import (
 // connector reads them the way it read the old token: it runs that bundle
 // (signer_bundle.js, lowered into signer_bundle.lowered.js) in goja and keeps
 // what the bundle hands crypto.subtle.importKey. Signing and opening are then
-// done here, in Go — the bundle is only asked for the keys, once per process.
+// done here, in Go — the bundle is only asked for the keys.
+//
+// MangaFire ships new keys about every two days. The embedded bundle is only
+// where a process starts: when the API retires its keys, the connector reads
+// the chunk the live site serves now, lowers it and runs it the same way
+// (liveKeys in keys.go), and carries on with those.
 //
 // Measured against the live site on 2026-12-17, see signer_bundle.README.md.
 
@@ -273,7 +278,22 @@ func readAPIKeys() (*apiKeys, error) {
 	if err != nil {
 		return nil, err
 	}
+	return runSigner(program)
+}
 
+// readAPIKeysFromLowered runs a bundle lowered from the chunk the live site
+// serves (see liveKeys). It is parsed afresh: it is read once per key rotation.
+func readAPIKeysFromLowered(name string, lowered string) (*apiKeys, error) {
+	program, err := goja.Compile(name, lowered, false)
+	if err != nil {
+		return nil, fmt.Errorf("parse mangafire signer bundle %s: %w", name, err)
+	}
+	return runSigner(program)
+}
+
+// runSigner runs a lowered bundle in a fresh runtime and returns the keys it
+// hands crypto.subtle.importKey.
+func runSigner(program *goja.Program) (*apiKeys, error) {
 	rt := goja.New()
 	timer := time.AfterFunc(readKeysTimeout, func() { rt.Interrupt("mangafire signer bundle timed out") })
 	defer timer.Stop()
@@ -336,8 +356,8 @@ func (keys *apiKeys) token(requestURI string, now time.Time) string {
 }
 
 // errSealedBody marks a response the keys could not open: MangaFire sealed it
-// with keys newer than the bundle's.
-var errSealedBody = errors.New("mangafire response does not open with signer_bundle.js's keys")
+// with newer keys than the connector's.
+var errSealedBody = errors.New("mangafire response does not open with the current keys")
 
 // open turns a sealed response body into its JSON: the nonce, the AES-GCM
 // ciphertext and tag, and inside it raw deflate. The inflated size is capped

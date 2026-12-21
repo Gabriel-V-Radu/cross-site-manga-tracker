@@ -185,11 +185,12 @@ func TestMangaFireTokenRejectionIsDistinct(t *testing.T) {
 	}
 }
 
-// When MangaFire ships a build with new keys, tokens signed with the
-// vendored bundle's answer key_retired. Nothing the connector can fetch cures
-// that, so it says what will — refreshing signer_bundle.js — and stands down
-// long enough not to ask again every poll.
-func TestMangaFireRetiredKeysNameTheBundle(t *testing.T) {
+// When MangaFire ships a build with new keys, tokens signed with the old ones
+// answer key_retired, and the connector reads the new ones from the live site
+// (keys_test.go). When the site does not give them up — here its home page is
+// missing — it says so, names the README, and stands down long enough not to
+// try again every poll.
+func TestMangaFireRetiredKeysStandDownWhenTheSiteHasNoNewOnes(t *testing.T) {
 	server := newFakeAPIServer(t)
 	connector := newTestConnector(server.URL)
 
@@ -199,8 +200,13 @@ func TestMangaFireRetiredKeysNameTheBundle(t *testing.T) {
 	server.rotate(rotatedKeys)
 
 	err := connector.HealthCheck(context.Background())
-	if err == nil || !strings.Contains(err.Error(), tokenRetired) || !strings.Contains(err.Error(), "signer_bundle.js") {
-		t.Fatalf("expected an error naming key_retired and the bundle, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), tokenRetired) ||
+		!strings.Contains(err.Error(), "reading new ones from the live site failed") ||
+		!strings.Contains(err.Error(), "signer_bundle.README.md") {
+		t.Fatalf("expected an error naming key_retired, the failed renewal and the README, got %v", err)
+	}
+	if server.hitsOn("/") != 1 {
+		t.Fatalf("the home page was asked %d times, want once", server.hitsOn("/"))
 	}
 	remaining, _ := connector.CooldownRemaining()
 	if remaining < 30*time.Minute {
