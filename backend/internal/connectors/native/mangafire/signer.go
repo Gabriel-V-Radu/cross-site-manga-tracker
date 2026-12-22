@@ -204,10 +204,10 @@ var crypto = {
 };
 `
 
-// readKeysScript finds the bundle's namespace object by the function it
-// carries rather than by its name (vmO_cf0994 in the 2026-12-17 build, which
-// a rebuild renames), asks it for the keys, and returns the key ID: the one
-// string the answer carries, next to the two imported keys.
+// readKeysScript finds the bundle's namespace object — which lowering publishes
+// on the global (signerNamespace) — by the function it carries, asks it for the
+// keys, and returns the key ID: the one string the answer carries, next to the
+// two imported keys.
 const readKeysScript = `
 (function () {
   var names = Object.getOwnPropertyNames(globalThis);

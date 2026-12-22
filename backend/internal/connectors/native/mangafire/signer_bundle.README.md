@@ -38,11 +38,14 @@ hid is `id`, chapter ids are strings (`"7me59zz"`), and the reader URL is
 
 ## Where the keys come from
 
-The key ID (`utl` on 2026-12-17, `2z2` since 2026-12-19) and both 32-byte keys (HMAC first, AES second)
+The key ID (the history is under Provenance) and both 32-byte keys (HMAC first, AES second)
 are compiled into MangaFire's VM-obfuscated `polyfill-*` chunk. Its namespace
-object (`vmO_cf0994` in this build) has `_readKeys()`, which returns
+object has `_readKeys()`, which returns
 `{ko: keyID, ja: Promise<HMAC key>, es: Promise<AES-GCM key>}` and builds them
-with `crypto.subtle.importKey("raw", …)`.
+with `crypto.subtle.importKey("raw", …)`. That object was a global until the
+2026-12-21 build (`vmO_cf0994`, `vmk_28cfbf`…) and is a constant of the module
+since the 2026-12-22 one, so lowering publishes it itself, at the one place the
+chunk assigns `_readKeys` (`signerNamespace`).
 
 The page also carries a sealed `window.__config`, but it does **not** feed the
 keys: the bundle reads the same keys with the real config, a garbage one or
@@ -115,19 +118,22 @@ run and fails if the result is not the embedded file, so the two cannot drift.
 
 ## Provenance
 
-- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxwmvn0mCoA6Udqi.js`
-  (369,233 bytes, SHA-256 `BBC83D87…D90F0D31`), imported by the page's `main-*.js`
-  (`window.__build` `a41e8de08a6a3e59891ed462bf05aa2a`). Key ID `3kz`.
-- Captured: 2026-12-21. Byte for byte upstream; do not hand-edit.
-- History — MangaFire rotates the keys about every two days:
+- Source: `https://s.mfcdn.nl/build/mf24/assets/polyfill-mxy2bjt1CEwLrmJN.js`
+  (370,177 bytes, SHA-256 `AB75BBCF…4637C863`), imported by the page's `main-*.js`
+  (`window.__build` `607508c07bc44ee06ba8bee282b69e3b`). Key ID `c73`.
+- Captured: 2026-12-22. Byte for byte upstream; do not hand-edit.
+- History — MangaFire rotates the keys every day or two:
   - 2026-12-17, `polyfill-mxrg1ndtBlNeMmVb.js`, build `a110c4cf…`, key `utl`;
     retired 2026-12-19 between 01:55 and 05:00 UTC.
   - 2026-12-19, `polyfill-mxtrzyxoAJ0bjXvX.js`, build `a8296b5b…`, key `2z2`;
     retired 2026-12-21 between 02:03 and 05:17 UTC. A build in between
     (`dc817a63…`, 2026-12-19 evening) kept `2z2`: a new build is not always
     new keys.
-  - None of the refreshes needed a code change: the import and export kept
-    their shape and only the runtime chunk's file name moved.
+  - 2026-12-21, `polyfill-mxwmvn0mCoA6Udqi.js`, build `a41e8de0…`, key `3kz`;
+    retired 2026-12-22 by 02:11 UTC. The first rotation the server met on its
+    own, and it failed: the namespace object had moved into the module.
+  - Up to `3kz` no refresh needed a code change; `c73` needed the namespace
+    published.
 
 ## When to refresh by hand
 
